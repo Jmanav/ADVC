@@ -44,8 +44,9 @@ that feed them. Exp-id names live in utils/results_index.py:EXP:
     t12_config           saved config blocks of every run used above
 
 Defended rows of the main tables (t01, t02, t05, t06, t07, t11) use only runs
-whose recipe is MAIN_RECIPE (or unrecorded); t01/t02/t05–t07 also accept an
-unrecorded train_seed, t11 requires it. MAIN_TRAIN_SEED is read from
+whose RECORDED recipe (slim checkpoint meta) is MAIN_RECIPE, whose checkpoint
+format is not legacy_* and whose exp_id is not E2_legacy; t01/t02/t05–t07 also
+accept an unrecorded train_seed, t11 requires it. MAIN_TRAIN_SEED is read from
 configs/revision.yaml seeds.train_seed.
 
 Modes
@@ -56,6 +57,10 @@ Modes
         (results/<dataset>/phase1_results.csv in the repo); reference values are
         READ from those CSV rows at runtime. Prints PASS/FAIL per check and exits
         non-zero on any FAIL or missing run.
+    python scripts/make_tables.py --check-legacy [--root R] [--tol 0.005]
+        Every row of the committed results/<dataset>/phase*_results.csv vs the
+        revision runs that re-measure it (see check_legacy). E2_legacy feeds this
+        check only, never a table. Exits non-zero on any FAIL or MISSING.
 """
 
 from __future__ import annotations
@@ -134,7 +139,14 @@ SPEC: dict[str, dict] = {
                         "caption": "Fixed-location vs random-location patch."},
     "t07_combined": {"exp_ids": [EXP["E7"]], "caption": "Combined attack at all precisions."},
     "t08_co_ablation": {"exp_ids": [EXP["T1_train"]],
-                        "caption": "Catastrophic-overfitting ablation: held-out metrics per epoch."},
+                        # Variant (c) = FGSM-RS + 50 % mixing = the paper recipe, i.e. the R0 AT runs
+                        # themselves (same config and seed; R0 logs the same per-epoch held-out
+                        # metrics), so it is not trained twice. Only R0 runs WITHOUT recipe overrides.
+                        "variant_c": {"exp_id": EXP["R0"], "dataset": "imagenette", "defense": "at",
+                                      "precision": ["fp32", "int8"], "recipe": MAIN_RECIPE},
+                        "variant_c_label": "T1c_fgsmrs_mix (= R0 paper recipe)",
+                        "caption": "Catastrophic-overfitting ablation: held-out metrics per epoch. "
+                                   "Variant (c) is the R0 paper-recipe AT run."},
     "t09_robust_teacher": {"variant": "robust_vs_clean_teacher", "a_label": "Clean teacher",
                            "b_label": "Robust teacher",
                            "caption": "AT+KD with a clean vs a robust teacher."},
@@ -362,13 +374,18 @@ class Ctx:
     # selection
     def select(self, base: pd.DataFrame, filters: dict, main_model: bool = True,
                require_seed: bool = False) -> pd.DataFrame:
-        """Rows of `base` matching canonical `filters`; defended rows restricted to
-        MAIN_RECIPE (or unrecorded) and MAIN_TRAIN_SEED (or unrecorded unless
-        require_seed) when `main_model`."""
+        """Rows of `base` matching canonical `filters`; when `main_model`, defended
+        rows must have a RECORDED recipe == MAIN_RECIPE (slim checkpoint meta), a
+        non-legacy checkpoint format, an exp_id other than E2_legacy, and
+        MAIN_TRAIN_SEED (or an unrecorded seed unless require_seed). July/legacy
+        checkpoints therefore never reach a main table."""
         rows = ri.find(base, where=filters)
         if main_model and len(rows):
             dfn = rows["defense"].astype(str)
-            rec_ok = rows["recipe"].map(lambda v: ri.is_missing(v) or v == MAIN_RECIPE)
+            fmt = rows["ckpt_format"] if "ckpt_format" in rows.columns else pd.Series(None, index=rows.index)
+            not_legacy = (fmt.map(lambda v: ri.is_missing(v) or not str(v).startswith("legacy"))
+                          & (rows["exp_id"].astype(str) != EXP["E2_legacy"]))
+            rec_ok = rows["recipe"].map(lambda v: not ri.is_missing(v) and v == MAIN_RECIPE) & not_legacy
             if require_seed:
                 seed_ok = rows["train_seed"].map(lambda v: not ri.is_missing(v))
             else:
@@ -941,15 +958,28 @@ def t08_co_ablation(ctx: Ctx, out_dir: Path) -> tuple[Table, list[str]]:
     """T1: per-epoch held-out metrics from epochs.jsonl; also the figure."""
     sp = SPEC["t08_co_ablation"]
     base = ri.find(ctx.ok, exp_id=sp["exp_ids"])
+    base = base[base["kind"] == "train"] if len(base) else base
+    # Variant (c): the R0 paper-recipe AT runs (main train seed, no recipe overrides).
+    vc = ri.find(ctx.ok, where=sp["variant_c"])
+    if len(vc):
+        vc = vc[(vc["kind"] == "train")
+                & vc["train_seed"].map(lambda v: _int_eq(v, ctx.main_seed))
+                & vc["config"].map(lambda c: isinstance(c, dict) and not (c.get("overrides") or {}))]
+    vc_rels = set(vc["run_rel"]) if len(vc) else set()
+    base = pd.concat([base, vc]) if len(vc) else base
     hdr = ["Dataset", "Precision", "Defense", "Variant", "Epoch", "LR", "Train adv acc",
            "Hold-out clean", "Hold-out FGSM", "Hold-out PGD"]
     t = Table("t08_co_ablation", sp["caption"], hdr, 4)
-    t.exp_ids = list(sp["exp_ids"])
+    t.exp_ids = list(sp["exp_ids"]) + [sp["variant_c"]["exp_id"]]
     curves: dict = {}
     if not len(base):
         t.add(["—"] * 4 + missing_cells(6, ["missing"]))
         return t, []
-    labels = {r["run_rel"]: _variant_label(base, r) for _, r in base.iterrows()}
+    if vc_rels:
+        t.register("variant_c", f"{sp['variant_c_label']}: read from the R0_train run itself "
+                   f"({', '.join(sorted(vc_rels))}); variant (c) is not trained separately.")
+    labels = {r["run_rel"]: (sp["variant_c_label"] if r["run_rel"] in vc_rels else _variant_label(base, r))
+              for _, r in base.iterrows()}
     counts = pd.Series(list(labels.values())).value_counts()
     for rel in labels:
         if counts[labels[rel]] > 1:
@@ -1211,6 +1241,104 @@ def check_e0(root: Path, tol: float, csv_root: Path) -> int:
     return 0 if fails == 0 else 1
 
 
+# ── Legacy parity check (--check-legacy) ─────────────────────────────────────
+
+_RETIRED_APRIL = ("RETIRED (April 2026 code: attack-normalisation bug fixed in cb4adf7, 1,000 images, "
+                  "PGD-10; see docs/AUDIT.md B1)")
+_RETIRED_NO_CKPT = "RETIRED (no Imagenette defended checkpoint survives; see docs/AUDIT.md)"
+# One entry per committed CSV. `exp`: exp_id of the revision runs compared with its
+# rows (robust metric); `clean_exp`: exp_ids whose `clean` runs give the full-set clean.
+LEGACY_CHECKS = [
+    {"csv": "results/tiny-imagenet/phase1_results.csv", "dataset": "tiny-imagenet", "defense": "none",
+     "exp": EXP["E2"], "clean_exp": [EXP["E1"], EXP["E2"]], "retired": {}},
+    {"csv": "results/imagenette/phase1_results.csv", "dataset": "imagenette", "defense": "none",
+     "exp": EXP["E2"], "clean_exp": [EXP["E1"], EXP["E2"]],
+     "retired": {"fp32": _RETIRED_APRIL, "int4": _RETIRED_APRIL}},
+    {"csv": "results/tiny-imagenet/phase2_at_results.csv", "dataset": "tiny-imagenet", "defense": "at",
+     "exp": EXP["E2_legacy"], "clean_exp": [EXP["E2_legacy"]], "retired": {}},
+    {"csv": "results/tiny-imagenet/phase2_atkd_results.csv", "dataset": "tiny-imagenet", "defense": "at_kd",
+     "exp": EXP["E2_legacy"], "clean_exp": [EXP["E2_legacy"]], "retired": {}},
+    {"csv": "results/imagenette/phase2_at_results.csv", "dataset": "imagenette", "defense": "at",
+     "exp": EXP["E2_legacy"], "clean_exp": [], "retired": "all", "retired_text": _RETIRED_NO_CKPT},
+    {"csv": "results/imagenette/phase2_atkd_results.csv", "dataset": "imagenette", "defense": "at_kd",
+     "exp": EXP["E2_legacy"], "clean_exp": [], "retired": "all", "retired_text": _RETIRED_NO_CKPT},
+]
+LEGACY_STOCHASTIC = {"pgd", "patch"}   # July PGD random start / patch location were unseeded
+
+
+def check_legacy(root: Path, tol: float, csv_root: Path) -> int:
+    """Compare every committed legacy CSV row with the revision runs that re-measure it.
+
+    Undefended rows (phase1) ← E2_main (robust) and E1_clean / E2_main (clean);
+    July TinyImageNet defended rows (phase2_at / phase2_atkd) ← E2_legacy.
+    A patch row whose clean_acc differs from the same model's FGSM-row clean_acc
+    holds the 500-image patch-subset clean, so it is compared with the patch
+    run's clean_acc; otherwise clean is compared with the full-set clean run.
+    Reference values are READ from the CSVs at runtime. Statuses: PASS, FAIL,
+    "FAIL (stochastic attack — unseeded in July)" for PGD/patch robust (still a
+    FAIL), RETIRED (row not reproducible by design), MISSING (no run yet).
+
+    Returns:
+        0 if no FAIL and no MISSING, else 1.
+    """
+    df = ri.build_index(root)
+    ok = ri.eval_runs(df)
+    n_fail = n_miss = n_pass = n_ret = 0
+    print(f"{'status':<44} {'csv':<46} {'prec':<5} {'attack':<7} {'metric':<10} "
+          f"{'ref':>9} {'run':>9} {'|Δ|':>9}  n  run_dir")
+    for chk in LEGACY_CHECKS:
+        path = csv_root / chk["csv"]
+        if not path.is_file():
+            print(f"{'MISSING':<44} {chk['csv']:<46} reference CSV not found: {path}")
+            n_miss += 1
+            continue
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f)
+                    if r.get("dataset", chk["dataset"]) in (chk["dataset"], "", None)
+                    and r.get("defense", "none") in (chk["defense"], "")]
+        fgsm_clean = {r["compression"]: r.get("clean_acc") for r in rows if r.get("attack") == "fgsm"}
+        dfilt = ["none", None] if chk["defense"] == "none" else chk["defense"]
+        for r in rows:
+            prec, att = r.get("compression"), r.get("attack")
+            retired = chk["retired_text"] if chk["retired"] == "all" else chk["retired"].get(prec)
+            for metric in ("clean_acc", "robust_acc"):
+                refv = float(r[metric])
+                head = f"{chk['csv']:<46} {prec:<5} {att:<7} {metric:<10} {refv:>9.4f}"
+                if retired:
+                    print(f"{'RETIRED':<44} {head}  {retired}")
+                    n_ret += 1
+                    continue
+                base = ri.find(ok, where={"dataset": chk["dataset"], "precision": prec, "defense": dfilt})
+                subset_clean = (metric == "clean_acc" and att == "patch" and fgsm_clean.get(prec) is not None
+                                and abs(float(fgsm_clean[prec]) - refv) > 1e-9)
+                if metric == "robust_acc" or subset_clean:
+                    cand = ri.find(base, exp_id=chk["exp"], attack=att)
+                else:
+                    cand = ri.find(base, exp_id=chk["clean_exp"], attack="clean")
+                    if not len(cand):   # any full-set attack run carries the same full-set clean
+                        cand = ri.find(base, exp_id=chk["clean_exp"] + [chk["exp"]], attack=["fgsm", "pgd"])
+                row, rels = ri.pick_latest(cand)
+                if row is None or ri.is_missing(row.get(metric)):
+                    print(f"{'MISSING':<44} {head} {'—':>9} {'—':>9}  "
+                          f"({ri.failure_reason(df, {'exp_id': chk['exp'], 'dataset': chk['dataset'], 'precision': prec})})")
+                    n_miss += 1
+                    continue
+                v = float(row[metric])
+                d = abs(v - refv)
+                if d <= tol:
+                    status = "PASS"
+                    n_pass += 1
+                else:
+                    status = ("FAIL (stochastic attack — unseeded in July)"
+                              if metric == "robust_acc" and att in LEGACY_STOCHASTIC else "FAIL")
+                    n_fail += 1
+                extra = f" ({len(rels)} runs; latest)" if len(rels) > 1 else ""
+                print(f"{status:<44} {head} {v:>9.4f} {d:>9.4f}  {_itxt(row.get('n_images'))} "
+                      f"[{row['run_rel']}]{extra}")
+    print(f"[check-legacy] tol={tol}: {n_pass} PASS, {n_fail} FAIL, {n_miss} MISSING, {n_ret} RETIRED")
+    return 0 if n_fail == 0 and n_miss == 0 else 1
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main() -> int:
@@ -1219,14 +1347,21 @@ def main() -> int:
     ap.add_argument("--root", default=None, help="results root (default: RESULTS_DIR / Kaggle default)")
     ap.add_argument("--out", default=None, help="output dir (default: <root>/tables)")
     ap.add_argument("--check-e0", action="store_true", help="E0 reproduction check against the committed CSVs")
-    ap.add_argument("--tol", type=float, default=E0_TOL_DEFAULT, help="E0 tolerance (absolute)")
+    ap.add_argument("--check-legacy", action="store_true",
+                    help="parity check: every committed legacy CSV row vs E2_main / E1_clean / E2_legacy runs")
+    ap.add_argument("--tol", type=float, default=E0_TOL_DEFAULT,
+                    help="tolerance (absolute) for --check-e0 / --check-legacy")
     ap.add_argument("--legacy-csv-root", default=str(_ROOT),
-                    help="directory holding results/<dataset>/phase1_results.csv (default: repo root)")
+                    help="directory holding results/<dataset>/phase*_results.csv (default: repo root)")
     args = ap.parse_args()
 
     root = ri.default_root(args.root)
+    if args.check_e0 and args.check_legacy:
+        ap.error("--check-e0 and --check-legacy are separate modes; run them one at a time")
     if args.check_e0:
         return check_e0(root, args.tol, Path(args.legacy_csv_root))
+    if args.check_legacy:
+        return check_legacy(root, args.tol, Path(args.legacy_csv_root))
 
     out_dir = Path(args.out) if args.out else root / "tables"
     out_dir.mkdir(parents=True, exist_ok=True)

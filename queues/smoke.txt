@@ -69,7 +69,7 @@ python scripts/evaluate.py --dataset tiny --precision int4 --defense atkd --ckpt
 python scripts/evaluate.py --dataset tiny --precision int8 --defense at --ckpt /kaggle/working/legacy_ckpts/tiny-imagenet/at/at_int8_epoch07.pt --exp-id SM_eval --attack fgsm --ckpt-format legacy --smoke --run-name legacy_int8_at_fgsm
 python scripts/evaluate.py --dataset tiny --precision int4 --defense atkd --ckpt /kaggle/working/legacy_ckpts/tiny-imagenet/atkd/atkd_int4_epoch07_full_model.pt --exp-id SM_eval --attack fgsm --ckpt-format legacy --smoke --run-name legacy_int4_atkd_fgsm
 python scripts/evaluate.py --dataset tiny --precision fp32 --defense at --ckpt /kaggle/working/legacy_ckpts/tiny-imagenet/at/at_fp32_epoch07.pt --exp-id SM_eval --attack fgsm --ckpt-format legacy --smoke --run-name legacy_fp32_at_fgsm
-python scripts/evaluate.py --dataset imagenette --attack transfer --source-precision fp32 --source-defense none --precision int8 --defense at --ckpt $RESULTS_DIR/SM_train/im_int8_atkd/ckpt_last.pt --smoke --exp-id SM_eval  #@ needs=SM_train/im_int8_atkd/metrics.json
+python scripts/evaluate.py --dataset imagenette --attack transfer --source-precision fp32 --source-defense none --precision int8 --defense atkd --ckpt $RESULTS_DIR/SM_train/im_int8_atkd/ckpt_last.pt --smoke --exp-id SM_eval  #@ needs=SM_train/im_int8_atkd/metrics.json
 python scripts/efficiency.py --dataset imagenette --precision int4 --defense none --smoke --exp-id SM_eff
 python scripts/efficiency.py --dataset imagenette --precision int8 --defense atkd --ckpt $RESULTS_DIR/SM_train/im_int8_atkd/ckpt_last.pt --smoke --exp-id SM_eff  #@ needs=SM_train/im_int8_atkd/metrics.json
 python scripts/grad_sanity.py cosine --dataset imagenette --precision int8 --smoke --exp-id SM_grad

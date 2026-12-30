@@ -486,16 +486,17 @@ class Estimator:
                           f"{n_evals} holdout evals of {n_h}"]}
 
     def job(self, cmd: str) -> dict:
-        toks = shlex.split(cmd)
-        script = next((t for t in toks if t.endswith(".py")), None)
-        rest = toks[toks.index(script) + 1:] if script else []
-        name = Path(script).name if script else None
+        name = None
         try:
+            toks = shlex.split(cmd)
+            script = next((t for t in toks if t.endswith(".py")), None)
+            rest = toks[toks.index(script) + 1:] if script else []
+            name = Path(script).name if script else None
             if name == "evaluate.py":
                 return self.eval_job(rest)
             if name == "train_defense.py":
                 return self.train_job(rest)
-        except (KeyError, SystemExit, ValueError) as exc:
+        except (Exception, SystemExit) as exc:   # any unparsable line is UNESTIMATED, never a crash
             return {"kind": f"UNESTIMATED ({name})", "seconds": None, "notes": [f"{type(exc).__name__}: {exc}"]}
         return {"kind": f"UNESTIMATED ({name})", "seconds": None, "notes": ["no cost model for this script"]}
 

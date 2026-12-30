@@ -336,7 +336,11 @@ def test_make_tables_accepts_evaluate_cli_vocabulary(make_tables, tmp_path: Path
     root = tmp_path / "results"
     _write_eval_run(root, "E2_main", "tiny_int8_atkd_pgd",
                     {"dataset": "tiny", "precision": "int8", "defense": "atkd", "attack": "pgd"},
-                    {"dataset": "tiny-imagenet", "precision": "int8", "defense": "atkd", "attack": "pgd"},
+                    {"dataset": "tiny-imagenet", "precision": "int8", "defense": "atkd", "attack": "pgd",
+                     # evaluate.py records the slim checkpoint's meta; main tables require
+                     # a recorded recipe == "paper" and a non-legacy format for defended rows.
+                     "checkpoint": {"format": "advc_slim_v1",
+                                    "meta": {"recipe_name": "paper", "train_seed": 42}}},
                     LABELS10, CLEAN10, ADV10)
     ctx = make_tables.Ctx(root)
     t = make_tables.t02_main(ctx)

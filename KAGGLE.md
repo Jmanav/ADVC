@@ -27,7 +27,7 @@ Everything runs from one notebook, `notebooks/revision_queue_kaggle.ipynb`, in *
 | 1 | `smoke` | `pytest` passes, or only CUDA/data skips with a reason are reported. Every smoke job is `done` in the summary (cell 7). Total target < 15 min. Paste cell 7's output back to Claude. |
 | 2 | `calibrate` | Paste the estimate table (GPU-h per tier, per-GPU wall clock with 2 shards) back to Claude. |
 | 3 | `tier1` | Cell 6 prints `--check-e0`, which must **PASS**: Imagenette INT8 clean vs 0.897325 and TinyImageNet FP32 FGSM vs 0.0554, ±0.005. If E0 fails, stop and report; do not run anything else. Repeat `tier1` sessions until the summary shows no `not-started` / `deferred` / `deadline` jobs. |
-| 4 | `tier2` | T4 seeds, T1 at INT8 |
+| 4 | `tier2` | T4 seeds 43/44 |
 | 5 | `tier3` | E7 combined, T3 at ε = 4/255, TinyImageNet T2/T3 |
 
 Smoke results go to the scratch dir `/kaggle/working/results_smoke` and are excluded from every table. Do **not** attach a smoke output as the results input of a tier session.

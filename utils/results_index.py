@@ -58,6 +58,7 @@ EXP = {
     "E0": "E0_repro",
     "E1": "E1_clean",
     "E2": "E2_main",
+    "E2_legacy": "E2_legacy",   # July TinyImageNet checkpoints: make_tables --check-legacy only, no table
     "E3": "E3_efficiency",
     "E4a": "E4a_cosine",
     "E4b": "E4b_pgdloss",
@@ -128,6 +129,9 @@ CANON: dict[str, list[str]] = {
     "teacher_sha": ["checkpoint.meta.teacher_sha256", "config.teacher_sha256"],
     "ckpt_path": ["checkpoint.path", "checkpoint_last", "args.ckpt"],
     "ckpt_sha": ["checkpoint.file_sha256", "checkpoint.sha256"],
+    # evaluate.py / efficiency.py / grad_sanity.py: utils.model_io format of the defended
+    # checkpoint ("advc_slim_v1" | "legacy_state_dict" | "legacy_full_model" | "none").
+    "ckpt_format": ["checkpoint.format"],
     "n_images": ["n_images", "subset.n"],
     "clean_acc": ["clean_acc"],
     "robust_acc": ["robust_acc"],
