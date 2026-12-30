@@ -1,0 +1,119 @@
+# configs/revision.yaml: settings for the Dec 2026 revision scripts
+# (scripts/evaluate.py, scripts/train_defense.py, run_queue.py, calibrate_time.py,
+# efficiency.py, grad_sanity.py, stats.py, make_tables.py).
+#
+# configs/base.yaml remains the source for every paper hyperparameter (eps, PGD,
+# patch, defense LR/epochs/batch/wd/warmup, KD alpha/tau, dataset paths). This
+# file holds only what the revision adds. The legacy experiments/*.py scripts
+# and run.py never read it, so nothing that produced the published CSVs changes.
+#
+# Section-1 defaults and their deviations from the July code: docs/AUDIT.md.
+
+seeds:
+  data_seed: 42      # picks eval subsets, the held-out train slice and the legacy val permutation. Never tied to training.
+  train_seed: 42     # init, data order, FGSM random start, patch init during training
+  attack_seed: 0     # eval-attack randomness; per-batch seed = hash(attack_seed, batch_idx)
+
+eval:
+  batch_size: 32     # also fixes the universal-per-batch patch composition, so it is recorded in metrics.json
+  # Eval subset per attack. "full" = the legacy seeded permutation
+  # randperm(len(val), generator seeded data_seed) truncated to dataset.val_subset_size,
+  # exactly as experiments/eval_phase1.py. An integer N = the first N of that permutation
+  # (the paper's 500-image patch/combined prefix).
+  subsets:
+    imagenette:    {clean: full, fgsm: full, pgd: full, patch: 500, combined: 500, transfer: full, sweep: 1000}
+    tiny-imagenet: {clean: full, fgsm: full, pgd: full, patch: 500, combined: 500, transfer: full, sweep: 1000}
+  restrict10_also: true   # Imagenette: also store the argmax restricted to the 10 Imagenette logits
+
+patch:
+  # The paper's patch = base.yaml patch.* with location "random" (one random window per batch).
+  # E6 fixed location: top-left corner of the 32x32 window, identical for all images and precisions.
+  fixed_offset: [96, 96]  # (row, col); [96, 96] centres the window in a 224x224 input
+
+combined:
+  project_clean: false    # paper behavior: PGD projects around the FGSM output (can reach 2*eps). true = project onto B_inf(x_clean, eps)
+
+sweep:                    # E5
+  eps_255: [1, 2, 4, 8]   # eps = v/255
+  pgd_steps: 10
+  alpha_factor: 0.25      # alpha = 2.5*eps/10 = 0.25*eps
+
+smoke:
+  n_images: 32
+  epochs: 1
+  pgd_steps: 2
+  patch_steps: 5
+  train_images: 64        # training images per smoke epoch
+  holdout: 32
+
+# Defense recipes for scripts/train_defense.py --recipe. Epochs, optimizer, LR per
+# precision, weight decay, warmup, batch size, eps, KD alpha and tau all come from
+# base.yaml (defense.*, at_kd.*). A recipe only sets the adversary, the batch mixing,
+# the loss form and which parameters train.
+recipes:
+  paper:                       # Section 1 as written (user decision 2026-12-30), the default
+    train_attack: fgsm_rs      # fgsm | fgsm_rs | pgd
+    random_start: true         # delta0 ~ U(-eps, eps) in pixel space
+    step_factor: 1.0           # step = step_factor * eps
+    project: true              # project onto B_inf(x, eps), then clamp to [0,1]
+    clean_mix: 0.5             # fraction of each batch left clean
+    loss: split                # 0.5*CE(clean part) + 0.5*CE(adv part); plain CE over the batch when clean_mix = 0
+    dequantize_last_blocks: true   # last N blocks + head -> FP32 nn.Linear from the dequantized weights (~7.48M trainable)
+    num_trainable_blocks: 4
+    kd_direction: t_s          # KL(p_T || p_S), as in the July code; s_t = KL(p_S || p_T)
+    warmup: linear             # Section 1: 1-epoch linear warmup, per optimizer step, from lr/steps to lr
+    holdout: true              # exclude the 500-image held-out train slice and log per-epoch metrics on it
+  july_imagenette:             # what produced the June Imagenette Phase-2 rows (bac7982); appendix only
+    train_attack: fgsm
+    random_start: false
+    step_factor: 1.0
+    project: false
+    clean_mix: 0.0
+    loss: batch_mean
+    dequantize_last_blocks: false  # ~21k trainable (LayerNorm + biases) at INT8/INT4
+    num_trainable_blocks: 4
+    kd_direction: t_s
+    warmup: lr_div10           # July code: epoch 1 at constant lr/10 (adversarial_training.py:396-400)
+    holdout: false             # July code trained on the full train split
+  july_tiny:                   # what produced the July TinyImageNet Phase-2 rows (f599193); appendix only
+    train_attack: fgsm_rs
+    random_start: true
+    step_factor: 1.0
+    project: false             # no projection: can reach 2*eps
+    clean_mix: 0.5
+    loss: batch_mean
+    dequantize_last_blocks: false
+    num_trainable_blocks: 4
+    kd_direction: t_s
+    warmup: lr_div10
+    holdout: false
+
+pgd_at:                        # T3: inner maximizer (used only with --train-attack pgd)
+  steps: 3
+  alpha_factor: 0.8333333      # alpha = 2.5*eps/3
+  random_start: true
+
+holdout:                       # T1: held-out slice of the TRAIN split, excluded from training
+  n: 500                       # chosen with data_seed; identical in every variant and seed
+  pgd_steps: 10                # per-epoch PGD-10 on the held-out slice
+  pgd_alpha_factor: 0.25       # alpha = 2.5*eps/10
+
+efficiency:                    # E3
+  warmup_iters: 20
+  timed_iters: 100
+  latency_batch: 1
+  throughput_batch: 64
+  memory_batches: [1, 64]
+
+grad_sanity:                   # E4
+  n_cosine: 256                # E4a
+  n_pgd_loss: 64               # E4b
+  n_logit_compare: 100         # E4d
+
+stats:                         # E8
+  bootstrap_resamples: 10000
+  ci: 0.95
+  seed: 0
+
+results:
+  root_env: RESULTS_DIR        # env var. Default root: /kaggle/working/results if /kaggle exists, else ./results

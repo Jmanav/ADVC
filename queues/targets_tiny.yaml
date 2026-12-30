@@ -1,0 +1,7 @@
+# E4c transfer targets for tiny: every INT8/INT4 model, undefended and defended (R0, Section-1 recipe).
+- {precision: int8, defense: none}
+- {precision: int8, defense: at, ckpt: $RESULTS_DIR/R0_train/tiny_int8_at_paper_s42/ckpt_last.pt}
+- {precision: int8, defense: atkd, ckpt: $RESULTS_DIR/R0_train/tiny_int8_atkd_paper_s42/ckpt_last.pt}
+- {precision: int4, defense: none}
+- {precision: int4, defense: at, ckpt: $RESULTS_DIR/R0_train/tiny_int4_at_paper_s42/ckpt_last.pt}
+- {precision: int4, defense: atkd, ckpt: $RESULTS_DIR/R0_train/tiny_int4_atkd_paper_s42/ckpt_last.pt}

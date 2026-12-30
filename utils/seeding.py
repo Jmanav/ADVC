@@ -100,3 +100,23 @@ def attack_seed(base: int, batch_idx: int) -> int:
         Integer seed.
     """
     return int(base) + int(batch_idx)
+
+
+def per_batch_seed(attack_seed: int, batch_idx: int) -> int:
+    """Collision-free per-batch seed for the revision scripts (scripts/evaluate.py).
+
+    int(sha256(f"{attack_seed}:{batch_idx}")) mod 2**31. Unlike attack_seed()
+    above (base + b, kept for run.py / Q4-sweep comparability), different
+    (attack_seed, batch) pairs do not share a stream (docs/AUDIT.md §4.10).
+
+    Args:
+        attack_seed: Run-level attack seed (configs/revision.yaml seeds.attack_seed).
+        batch_idx: 0-based batch index in the evaluation order.
+
+    Returns:
+        Integer in [0, 2**31).
+    """
+    import hashlib
+
+    digest = hashlib.sha256(f"{int(attack_seed)}:{int(batch_idx)}".encode("ascii")).hexdigest()
+    return int(digest, 16) % (2 ** 31)

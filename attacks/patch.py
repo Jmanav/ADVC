@@ -24,12 +24,20 @@ class PatchAttack:
 
     Optimises a patch_size × patch_size square patch via PGD-style gradient
     ascent (sign updates, lr step size) to maximise the cross-entropy loss.
-    The patch is placed at a uniformly random location for each forward call.
+    With location="random" (the default, and what produced every published
+    number) the patch is placed at a uniformly random location for each
+    forward call (one window per batch, drawn from the global torch RNG).
+    With location="fixed" the window's top-left corner is `offset` for every
+    image and every batch, and no RNG is consumed for the placement.
 
     Normalisation handling: inputs are expected to be ImageNet-normalised
     (values outside [0, 1]).  The attack internally un-normalises to [0, 1]
     before compositing, passes re-normalised images to the model, and returns
     re-normalised adversarial images so the output matches the input range.
+
+    After each call, `last_location` holds the (row, col) top-left corner of
+    the window that was used (patch covers rows row:row+patch_size and cols
+    col:col+patch_size).
 
     Args:
         model:      A torch.nn.Module in eval mode.
@@ -38,6 +46,9 @@ class PatchAttack:
         lr:         Step size for each gradient-sign update.
         mean:       ImageNet normalisation mean, list of 3 floats.
         std:        ImageNet normalisation std,  list of 3 floats.
+        location:   "random" (default) or "fixed".
+        offset:     (row, col) top-left corner; required for "fixed",
+                    ignored for "random".
     """
 
     def __init__(
@@ -48,6 +59,8 @@ class PatchAttack:
         lr: float,
         mean: list,
         std: list,
+        location: str = "random",
+        offset: tuple[int, int] | None = None,
     ) -> None:
         self.model = model
         self.patch_size = patch_size
@@ -55,6 +68,17 @@ class PatchAttack:
         self.lr = lr
         self.mean = mean
         self.std = std
+        if location not in ("random", "fixed"):
+            raise ValueError(f"patch location must be 'random' or 'fixed', got {location!r}")
+        if location == "fixed":
+            if offset is None or len(offset) != 2:
+                raise ValueError(f"patch location 'fixed' needs offset=(row, col), got {offset!r}")
+            offset = (int(offset[0]), int(offset[1]))
+            if offset[0] < 0 or offset[1] < 0:
+                raise ValueError(f"patch offset must be non-negative, got {offset}")
+        self.location = location
+        self.offset = offset if location == "fixed" else None
+        self.last_location: tuple[int, int] | None = None
 
     def __call__(
         self,
@@ -92,9 +116,19 @@ class PatchAttack:
             f"max={images_unnorm.max().item():.4f}"
         )
 
-        # Random top-left corner — same placement for all images in the batch
-        row = torch.randint(0, H - ps + 1, (1,)).item()
-        col = torch.randint(0, W - ps + 1, (1,)).item()
+        if self.location == "random":
+            # Random top-left corner — same placement for all images in the batch
+            row = torch.randint(0, H - ps + 1, (1,)).item()
+            col = torch.randint(0, W - ps + 1, (1,)).item()
+        else:
+            # Fixed top-left corner — same for every image and every batch
+            row, col = self.offset
+            if row + ps > H or col + ps > W:
+                raise ValueError(
+                    f"fixed patch window rows {row}:{row + ps}, cols {col}:{col + ps} "
+                    f"does not fit in a {H}x{W} image"
+                )
+        self.last_location = (int(row), int(col))
 
         # Spatial mask — 1 where patch goes, 0 elsewhere; broadcast over batch
         mask = torch.zeros(1, C, H, W, device=device)
@@ -144,13 +178,21 @@ class PatchAttack:
 def build_attack(
     model: torch.nn.Module,
     config: dict,
+    location: str | None = None,
+    offset: tuple[int, int] | None = None,
 ) -> PatchAttack:
     """
     Build an adversarial patch attack bound to the given model.
 
+    Placement: the `location` / `offset` arguments win; otherwise the optional
+    config keys `patch.location` / `patch.offset` are read; otherwise
+    "random" (the published behaviour; base.yaml sets neither key).
+
     Args:
-        model:  A torch.nn.Module in eval mode.
-        config: Parsed base.yaml config dict.
+        model:    A torch.nn.Module in eval mode.
+        config:   Parsed base.yaml config dict.
+        location: Optional override, "random" or "fixed".
+        offset:   Optional override, (row, col) top-left corner for "fixed".
 
     Returns:
         attack: PatchAttack instance ready for inference.
@@ -158,6 +200,10 @@ def build_attack(
     patch_cfg = config["patch"]
     mean = config["dataset"]["mean"]
     std  = config["dataset"]["std"]
+    if location is None:
+        location = patch_cfg.get("location", "random")
+    if offset is None:
+        offset = patch_cfg.get("offset")
     return PatchAttack(
         model=model,
         patch_size=patch_cfg["patch_size"],
@@ -165,6 +211,8 @@ def build_attack(
         lr=patch_cfg["lr"],
         mean=mean,
         std=std,
+        location=location,
+        offset=tuple(offset) if offset is not None else None,
     )
 
 
@@ -199,7 +247,10 @@ def print_attack_info(config: dict) -> None:
     print(f"        coverage   : {coverage:.1f}% of {img_size}x{img_size} image")
     print(f"        steps      : {patch_cfg['steps']}")
     print(f"        lr         : {patch_cfg['lr']}")
-    print(f"        placement  : random (per batch)")
+    if patch_cfg.get("location", "random") == "fixed":
+        print(f"        placement  : fixed, top-left {tuple(patch_cfg.get('offset'))}")
+    else:
+        print(f"        placement  : random (per batch)")
 
 
 # Sanity check — run directly to verify attack builds and runs

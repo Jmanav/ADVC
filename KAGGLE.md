@@ -1,0 +1,84 @@
+# Running the revision experiments on Kaggle (GPU T4 x2)
+
+Everything runs from one notebook, `notebooks/revision_queue_kaggle.ipynb`, in **Save & Run All (Commit)** mode. Each GPU runs one independent `scripts/run_queue.py` process; the code never uses DataParallel/DDP with bitsandbytes. Every number in every table comes from a `metrics.json` / `preds.npz` / `epochs.jsonl` written by a script.
+
+## 1. One-time setup
+
+1. **Get the code into Kaggle.**
+   - **Internet ON (recommended):** the notebook runs `git clone -b revision-w1 https://github.com/Jmanav/ADVC.git` itself. Push the branch first. The commit used is printed in cell 2 and saved in every `metrics.json` (`env_info.git`).
+   - **Internet OFF:** upload the repo folder as a Kaggle dataset, then add a line at the top of cell 2: `!cp -r /kaggle/input/<repo-dataset>/ADVC /kaggle/working/ADVC`. The clone is then skipped. You still need internet once, for the pip pins and the timm weight download; without it, attach both as datasets.
+2. **Notebook settings:**
+   - Accelerator **GPU T4 x2**. Cell 2 asserts that 2 GPUs are present.
+   - Internet **On**.
+   - Persistence: Files only.
+3. **Inputs (Add Input):**
+
+   | Input | Why |
+   |---|---|
+   | Imagenette, full-size `imagenette2` (e.g. `adityakane/imagenette2`) | June paper runs used `/kaggle/working/imagenette2`. `kaggle_setup.py` refuses the 320-px copy unless `ALLOW_320 = True` (cell 1), which changes the data relative to the paper. |
+   | TinyImageNet-200 (e.g. `albert1994/tinyimagenet`) | `kaggle_setup.py` builds `/kaggle/working/tiny_if` via `scripts/prepare_tiny_imagenet.py --root <input> --out /kaggle/working/tiny_if`. |
+   | `jainmanav20/advc-results` | Holds `deit_small_ft.pt` (the TinyImageNet fine-tuned base, required for every TinyImageNet run) and the 6 July TinyImageNet defended checkpoints (`*_epoch07*.pt`, used only by `E2_legacy`). Their path must contain `tiny-imagenet`. |
+   | From session 2 on: **the previous session's output of this notebook** | Add Input → Notebook Output → this notebook → the latest version. This restores `results/`. |
+
+## 2. Order of sessions
+
+| Step | `MODE` (cell 1) | What to check before continuing |
+|---|---|---|
+| 1 | `smoke` | `pytest` passes, or only CUDA/data skips with a reason are reported. Every smoke job is `done` in the summary (cell 7). Total target < 15 min. Paste cell 7's output back to Claude. |
+| 2 | `calibrate` | Paste the estimate table (GPU-h per tier, per-GPU wall clock with 2 shards) back to Claude. |
+| 3 | `tier1` | Cell 6 prints `--check-e0`, which must **PASS**: Imagenette INT8 clean vs 0.897325 and TinyImageNet FP32 FGSM vs 0.0554, ±0.005. If E0 fails, stop and report; do not run anything else. Repeat `tier1` sessions until the summary shows no `not-started` / `deferred` / `deadline` jobs. |
+| 4 | `tier2` | T4 seeds, T1 at INT8 |
+| 5 | `tier3` | E7 combined, T3 at ε = 4/255, TinyImageNet T2/T3 |
+
+Smoke results go to the scratch dir `/kaggle/working/results_smoke` and are excluded from every table. Do **not** attach a smoke output as the results input of a tier session.
+
+## 3. What one tier session does
+
+- **Cell 3** (`kaggle_setup.py`):
+  - checks GPUs and library pins;
+  - extracts/links Imagenette and prepares TinyImageNet;
+  - places `deit_small_ft.pt` where `models/loader.py` expects it;
+  - links the July checkpoints under `/kaggle/working/legacy_ckpts/tiny-imagenet/{at,atkd}/`;
+  - merges every attached `*/results` tree into `/kaggle/working/results` (copy-merge, never overwrites newer files).
+- **Cell 5** starts two shards in parallel:
+  ```
+  python scripts/run_queue.py --queue queues/tier1.txt --gpu 0 --shard 0/2 --time-budget-h <B>
+  python scripts/run_queue.py --queue queues/tier1.txt --gpu 1 --shard 1/2 --time-budget-h <B>
+  ```
+  - B = 11.0 h minus setup time minus 0.35 h reserved for cells 6–7.
+  - Job *i* belongs to shard *i* mod 2.
+  - A job whose `#@ needs=` files do not exist yet (e.g. an eval waiting for a training run's `metrics.json`) is deferred and retried.
+  - No job starts with < 20 min of budget left.
+  - Training stops cleanly between epochs when the next epoch would overrun (exit 4, resumable).
+- **Cell 6** runs the E0 and legacy-parity checks, `stats.py` (E8) and `make_tables.py`. Tables go to `/kaggle/working/results/tables/`, with `provenance.json` mapping each cell to its run directories.
+- **Cell 7** prints the per-shard summaries and any `failed.json`. It then deletes the data copies from `/kaggle/working` so the output stays small; results and logs are kept.
+
+## 4. Persisting and resuming
+
+- `/kaggle/working` is wiped between sessions. The committed notebook's output (`/kaggle/working/results`) is what persists.
+- Attach it to the next session as an input (§1.3). Cell 3 finds any attached `…/results` tree and restores it.
+- Alternatively, publish it as a dataset version and attach that:
+  `kaggle datasets version -p /kaggle/working/results -m "<tier> session <n>"`
+- **Resume rules:**
+
+  | Situation | What happens |
+  |---|---|
+  | An evaluation with `metrics.json` | Skipped before any model is loaded |
+  | A training run with `ckpt_last.pt` and no `metrics.json` | Resumes at the next epoch: trainable params, optimizer, scheduler, RNG and data-order state are restored |
+  | A run that left `failed.json` | Retried on the next pass. The old `failed.json` is archived when it succeeds. |
+
+- Re-running the same tier is always safe.
+- Output size: each training run keeps `ckpt_last.pt` plus its final epoch file, ≈ 2 × (7.5 M trainable params + AdamW state) ≈ 180 MB. About 30 training runs across all tiers is roughly 5–6 GB, well under the 20 GB output limit.
+
+## 5. Re-generating queues and tables
+
+- `bash queues/make_queues.sh` regenerates `queues/*.txt` and `queues/targets_*.yaml`. Edit the script, never the `.txt` files.
+- `python scripts/make_tables.py --root /kaggle/working/results` rebuilds every table. A missing or failed run is rendered as `—` with a footnote; no gap is ever filled.
+- `python scripts/calibrate_time.py --estimate queues/tier1.txt` re-estimates the remaining work from `_calibration/calibration.json`.
+
+## 6. Do not
+
+- Do not edit `configs/base.yaml`; it holds the paper's settings. Revision-only settings live in `configs/revision.yaml`.
+- Do not change hyperparameters to improve results.
+- Do not run on CPU. Cell 2 asserts 2 GPUs.
+- Do not mix smoke and real results directories.
