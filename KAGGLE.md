@@ -11,6 +11,7 @@ Everything runs from one notebook, `notebooks/revision_queue_kaggle.ipynb`, in *
    - Accelerator **GPU T4 x2**. Cell 2 asserts that 2 GPUs are present.
    - Internet **On**.
    - Persistence: Files only.
+   - **Secrets** (Add-ons → Secrets), for the hourly backup: `KAGGLE_USERNAME` and `KAGGLE_KEY`, the two values in the `kaggle.json` API token from your Kaggle account settings. Set `BACKUP_DATASET` in cell 1 to `<your-username>/advc-revision-results`; the private dataset is created on the first upload. Set `BACKUP_DATASET = ''` to run without backup.
 3. **Inputs (Add Input):**
 
    | Input | Why |
@@ -18,7 +19,7 @@ Everything runs from one notebook, `notebooks/revision_queue_kaggle.ipynb`, in *
    | Imagenette, full-size `imagenette2` (e.g. `adityakane/imagenette2`) | June paper runs used `/kaggle/working/imagenette2`. `kaggle_setup.py` refuses the 320-px copy unless `ALLOW_320 = True` (cell 1), which changes the data relative to the paper. |
    | TinyImageNet-200 (e.g. `albert1994/tinyimagenet`) | `kaggle_setup.py` builds `/kaggle/working/tiny_if` via `scripts/prepare_tiny_imagenet.py --root <input> --out /kaggle/working/tiny_if`. |
    | `jainmanav20/advc-results` | Holds `deit_small_ft.pt` (the TinyImageNet fine-tuned base, required for every TinyImageNet run) and the 6 July TinyImageNet defended checkpoints (`*_epoch07*.pt`, used only by `E2_legacy`). Their path must contain `tiny-imagenet`. |
-   | From session 2 on: **the previous session's output of this notebook** | Add Input → Notebook Output → this notebook → the latest version. This restores `results/`. |
+   | From session 2 on: **the previous session's output of this notebook**, or the backup dataset `BACKUP_DATASET`, or both | Add Input → Notebook Output → this notebook → the latest version, and/or Add Input → Your Datasets → `advc-revision-results`. If the previous session was killed, its notebook output may be missing: use the backup dataset. Cell 3 restores only the newest snapshot (by `_snapshot.json`). |
 
 ## 2. Order of sessions
 
@@ -39,26 +40,26 @@ Smoke results go to the scratch dir `/kaggle/working/results_smoke` and are excl
   - extracts/links Imagenette and prepares TinyImageNet;
   - places `deit_small_ft.pt` where `models/loader.py` expects it;
   - links the July checkpoints under `/kaggle/working/legacy_ckpts/tiny-imagenet/{at,atkd}/`;
-  - merges every attached `*/results` tree into `/kaggle/working/results` (copy-merge, never overwrites newer files).
+  - restores the newest attached results snapshot (notebook output or backup dataset, by `_snapshot.json`) into `/kaggle/working/results`.
+- **Cell 3b** checks the Kaggle API credentials (stops the session at once if they are rejected) and starts `scripts/backup_results.py` in the background. Every `BACKUP_EVERY_MIN` minutes (default 60) it uploads a snapshot of `results/` as a new version of the private dataset and deletes the older versions. `ckpt_epoch*.pt` (a copy of `ckpt_last.pt`), locks, heartbeats and temporary files are left out. Upload errors are logged in `nb_logs/backup.log` and never stop the experiments.
 - **Cell 5** starts two shards in parallel:
   ```
   python scripts/run_queue.py --queue queues/tier1.txt --gpu 0 --shard 0/2 --time-budget-h <B>
   python scripts/run_queue.py --queue queues/tier1.txt --gpu 1 --shard 1/2 --time-budget-h <B>
   ```
-  - B = 11.0 h minus setup time minus 0.35 h reserved for cells 6–7.
+  - B = `SESSION_BUDGET_H` minus setup time minus `POST_RESERVE_H` (0.35 h for cells 6–7, plus 0.25 h for the final upload when the backup is on).
   - Job *i* belongs to shard *i* mod 2.
   - A job whose `#@ needs=` files do not exist yet (e.g. an eval waiting for a training run's `metrics.json`) is deferred and retried.
   - No job starts with < 20 min of budget left.
   - Training stops cleanly between epochs when the next epoch would overrun (exit 4, resumable).
 - **Cell 6** runs the E0 and legacy-parity checks, `stats.py` (E8) and `make_tables.py`. Tables go to `/kaggle/working/results/tables/`, with `provenance.json` mapping each cell to its run directories.
-- **Cell 7** prints the per-shard summaries and any `failed.json`. It then deletes the data copies from `/kaggle/working` so the output stays small; results and logs are kept.
+- **Cell 7** prints the per-shard summaries and any `failed.json`. It then deletes the data copies from `/kaggle/working` so the output stays small; results and logs are kept. With the backup on, it then makes the final upload and waits for it.
 
 ## 4. Persisting and resuming
 
-- `/kaggle/working` is wiped between sessions. The committed notebook's output (`/kaggle/working/results`) is what persists.
-- Attach it to the next session as an input (§1.3). Cell 3 finds any attached `…/results` tree and restores it.
-- Alternatively, publish it as a dataset version and attach that:
-  `kaggle datasets version -p /kaggle/working/results -m "<tier> session <n>"`
+- `/kaggle/working` is wiped between sessions. Two copies of `results/` persist: the committed notebook's output (only if the session ends normally) and the backup dataset (at most `BACKUP_EVERY_MIN` minutes old, even if the session is killed).
+- A session that hits the 12 h limit or runs out of GPU quota is killed, and its notebook output is probably lost. Keep `SESSION_BUDGET_H` at or below (quota left ÷ quota rate) − 1 and at most 11, so the session ends on its own.
+- Attach the notebook output, the backup dataset, or both to the next session (§1.3). Cell 3 restores the newest snapshot.
 - **Resume rules:**
 
   | Situation | What happens |
