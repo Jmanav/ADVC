@@ -90,12 +90,18 @@ def check_credentials(dataset: str) -> int:
     if owner != os.environ["KAGGLE_USERNAME"]:
         log(f"dataset owner {owner!r} != KAGGLE_USERNAME {os.environ['KAGGLE_USERNAME']!r}")
         return 2
-    rc, out = kaggle(["datasets", "status", dataset], timeout=120)
-    low = out.lower()
-    if rc == 127 or any(m in low for m in AUTH_MARKERS):
+    # New-style API tokens (KGAT_...) are read from KAGGLE_API_TOKEN by kaggle >= 1.8.
+    if os.environ["KAGGLE_KEY"].startswith("KGAT_") and not os.environ.get("KAGGLE_API_TOKEN"):
+        os.environ["KAGGLE_API_TOKEN"] = os.environ["KAGGLE_KEY"]
+        log("KAGGLE_KEY is a new-style token; also passing it as KAGGLE_API_TOKEN")
+    # Authentication: listing your own datasets works whether or not the target exists.
+    rc, out = kaggle(["datasets", "list", "--mine"], timeout=120)
+    if rc == 127 or rc != 0 or any(m in out.lower() for m in AUTH_MARKERS):
         log(f"credential check failed (exit {rc}): {out.strip()[:300]}")
         return 2
-    state = "exists" if looks_ok(rc, out) else "does not exist yet (created on first upload)"
+    # The target: Kaggle answers 403 (not 404) for a dataset that does not exist yet.
+    rc, out = kaggle(["datasets", "status", dataset], timeout=120)
+    state = "exists" if looks_ok(rc, out) else "not found yet (created on the first upload)"
     log(f"credentials ok; dataset {dataset} {state}")
     return 0
 
