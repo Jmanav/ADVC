@@ -39,7 +39,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -187,6 +189,41 @@ def setup_imagenette(raw: dict, allow_320: bool, search_depth: int) -> dict:
 
 # ── 4: TinyImageNet ───────────────────────────────────────────────────────────
 
+LOCAL_TINY = Path("/kaggle/working/tiny-imagenet-200")
+
+
+def copy_tiny_local(src: Path, dst: Path, workers: int = 64) -> tuple[int, float]:
+    """Copy wnids.txt, train/ and val/ of a read-only tiny-imagenet-200 tree to local disk.
+
+    Reading ~110k small files through the /kaggle/input mount ran at ~27 img/s
+    in the 2027-01-01 calibration (and RESULTS_LOG R-004), which made every
+    TinyImageNet epoch loader-bound. Per-file latency dominates, so many threads
+    copy in parallel. The bytes are identical: results do not change, only speed.
+    Files are written as <name>.part and renamed, so a copied file is never partial.
+    """
+    t0 = time.time()
+    pairs = []
+    for sub in ("train", "val"):
+        for dirpath, _dirs, files in os.walk(src / sub):
+            rel = Path(dirpath).relative_to(src)
+            (dst / rel).mkdir(parents=True, exist_ok=True)
+            pairs += [(Path(dirpath) / f, dst / rel / f) for f in files]
+    shutil.copyfile(src / "wnids.txt", dst / "wnids.txt")
+
+    def one(pair: tuple[Path, Path]) -> None:
+        s, d = pair
+        if d.exists():
+            return
+        tmp = d.with_name(d.name + ".part")
+        shutil.copyfile(s, tmp)
+        os.replace(tmp, d)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for _ in ex.map(one, pairs, chunksize=256):
+            pass
+    return len(pairs), time.time() - t0
+
+
 def setup_tiny(raw: dict, search_depth: int) -> dict:
     """Build tiny_if/{train_if,val_if,wnids.txt} with prepare_tiny_imagenet.py if missing."""
     blk = raw["dataset"]["tiny-imagenet"]
@@ -216,6 +253,11 @@ def setup_tiny(raw: dict, search_depth: int) -> dict:
         src = cand if (cand / "wnids.txt").is_file() else None
     if src is None:
         return {"ok": False, "msg": "tiny-imagenet-200 (wnids.txt + train/ + val/) not found under /kaggle/input"}
+    if str(src).startswith(str(INPUT_ROOT)):
+        print(f"[setup] copying {src} -> {LOCAL_TINY} (parallel; the input mount is slow per file) ...", flush=True)
+        n, secs = copy_tiny_local(src, LOCAL_TINY)
+        print(f"[setup] copied {n} files in {secs:.0f}s ({n / max(secs, 1e-9):.0f} files/s)", flush=True)
+        src = LOCAL_TINY
     cmd = [sys.executable, str(REPO_ROOT / "scripts" / "prepare_tiny_imagenet.py"), "--root", str(src),
            "--out", str(out)]
     print(f"[setup] $ {' '.join(cmd)}", flush=True)
@@ -227,12 +269,35 @@ def setup_tiny(raw: dict, search_depth: int) -> dict:
 
 # ── 5: restore ────────────────────────────────────────────────────────────────
 
+def _skip_file(name: str, rel: Path, pats: list[str], exclude: list[str]) -> bool:
+    return any(fnmatch.fnmatch(name, p) for p in pats) or any(fnmatch.fnmatch(str(rel), p) for p in exclude)
+
+
+def _epochs_done(run: Path) -> int:
+    """Number of epoch lines in a training run's epochs.jsonl (0 if none): progress of an unfinished run."""
+    try:
+        return sum(1 for ln in (run / "epochs.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip())
+    except OSError:
+        return 0
+
+
 def restore(srcs: list[str], root: Path, exclude: list[str]) -> dict:
-    """Copy-merge each src tree into root; keep newer/equal destination files."""
+    """Merge results trees into root, run directory by run directory.
+
+    srcs are given oldest snapshot first (several accounts may each contribute one).
+    A run directory is <exp_id>/<run_name>/ and is always taken WHOLE from one source:
+      * a finished run (metrics.json present) is never replaced by an unfinished copy;
+      * between two unfinished copies the one with more epochs in epochs.jsonl wins,
+        ties go to the later (newer) source;
+      * between two finished copies the first one is kept.
+    So a done marker can never end up next to another source's stale checkpoint.
+    Files outside run directories (_queue/, _calibration/, tables/ ...) are copied
+    file by file, a later source overwriting an earlier one.
+    """
     if not srcs:
         return {"ok": True, "msg": "no --restore given"}
     pats = ALWAYS_SKIP + list(exclude)
-    copied = kept = skipped = 0
+    runs_taken = runs_kept = files = skipped = 0
     nbytes = 0
     missing = []
     for s in srcs:
@@ -244,24 +309,44 @@ def restore(srcs: list[str], root: Path, exclude: list[str]) -> dict:
         if (sp / "results").is_dir() and not any((sp / x).exists() for x in ("_queue", "_calibration")):
             print(f"[setup] note: {sp} contains results/; restoring from {sp / 'results'}", flush=True)
             sp = sp / "results"
-        for dirpath, _dirs, files in os.walk(sp):
+        run_rels: set[Path] = set()
+        for exp in sorted(p for p in sp.iterdir() if p.is_dir() and not p.name.startswith("_") and p.name != "tables"):
+            for run in sorted(p for p in exp.iterdir() if p.is_dir()):
+                rel = run.relative_to(sp)
+                run_rels.add(rel)
+                dst = root / rel
+                s_done, d_done = (run / "metrics.json").is_file(), (dst / "metrics.json").is_file()
+                if dst.exists():
+                    if d_done or (not s_done and _epochs_done(dst) > _epochs_done(run)):
+                        runs_kept += 1
+                        continue
+                    shutil.rmtree(dst)
+                for dirpath, _dirs, fnames in os.walk(run):
+                    for f in fnames:
+                        src_f = Path(dirpath) / f
+                        frel = src_f.relative_to(sp)
+                        if _skip_file(f, frel, pats, exclude):
+                            skipped += 1
+                            continue
+                        (root / frel).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, root / frel)
+                        nbytes += src_f.stat().st_size
+                runs_taken += 1
+        for dirpath, dirs, fnames in os.walk(sp):
             rel_dir = Path(dirpath).relative_to(sp)
-            for f in files:
-                if any(fnmatch.fnmatch(f, p) for p in pats) or any(
-                        fnmatch.fnmatch(str(rel_dir / f), p) for p in exclude):
+            dirs[:] = [d for d in dirs if rel_dir / d not in run_rels]
+            for f in fnames:
+                frel = rel_dir / f
+                if _skip_file(f, frel, pats, exclude):
                     skipped += 1
                     continue
-                src_f = Path(dirpath) / f
-                dst_f = root / rel_dir / f
-                if dst_f.exists() and dst_f.stat().st_mtime >= src_f.stat().st_mtime:
-                    kept += 1
-                    continue
-                dst_f.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_f, dst_f)
-                copied += 1
-                nbytes += src_f.stat().st_size
+                (root / frel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(Path(dirpath) / f, root / frel)
+                files += 1
+                nbytes += (Path(dirpath) / f).stat().st_size
     ok = not missing
-    msg = f"copied {copied} files ({nbytes / 1e9:.2f} GB), kept {kept} newer, skipped {skipped} lock/tmp"
+    msg = (f"{len(srcs) - len(missing)} source(s): took {runs_taken} run dirs, kept {runs_kept} existing, "
+           f"{files} other files, {nbytes / 1e9:.2f} GB; skipped {skipped} lock/tmp")
     if missing:
         msg += f"; NOT FOUND: {missing}"
     return {"ok": ok, "msg": msg}
@@ -345,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--legacy-link-dir", default="/kaggle/working/legacy_ckpts/tiny-imagenet")
     ap.add_argument("--search-depth", type=int, default=5)
     ap.add_argument("--skip-data", action="store_true", help="skip steps 3-4")
+    ap.add_argument("--data", default="all", choices=("all", "imagenette", "tiny"),
+                    help="prepare only this dataset (multi-account split)")
     args = ap.parse_args(argv)
 
     root = Path(args.out).expanduser().resolve() if args.out else resolve_results_root()
@@ -365,8 +452,9 @@ def main(argv: list[str] | None = None) -> int:
 
     step("gpus", check_gpus)
     step("versions", check_versions)
-    if not args.skip_data:
+    if not args.skip_data and args.data in ("all", "imagenette"):
         step("imagenette", setup_imagenette, raw, args.allow_320, args.search_depth)
+    if not args.skip_data and args.data in ("all", "tiny"):
         step("tiny-imagenet", setup_tiny, raw, args.search_depth)
     step("restore", restore, args.restore, root, args.restore_exclude)
     step("finetuned_base", setup_finetuned, raw, root, args.search_depth + 2)

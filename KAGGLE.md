@@ -11,7 +11,7 @@ Everything runs from one notebook, `notebooks/revision_queue_kaggle.ipynb`, in *
    - Accelerator **GPU T4 x2**. Cell 2 asserts that 2 GPUs are present.
    - Internet **On**.
    - Persistence: Files only.
-   - **Secrets** (Add-ons → Secrets), for the hourly backup: `KAGGLE_USERNAME` and `KAGGLE_KEY`, the two values in the `kaggle.json` API token from your Kaggle account settings. Set `BACKUP_DATASET` in cell 1 to `<your-username>/advc-revision-results`; the private dataset is created on the first upload. Set `BACKUP_DATASET = ''` to run without backup.
+   - **Secrets** (Add-ons → Secrets), for the hourly backup: `KAGGLE_USERNAME` and `KAGGLE_KEY`, the two values in the `kaggle.json` API token from your Kaggle account settings. Leave `BACKUP_DATASET = 'auto'` in cell 1: it backs up to `<KAGGLE_USERNAME>/advc-revision-results`, a private dataset created on the first upload. Set `BACKUP_DATASET = ''` to run without backup.
 3. **Inputs (Add Input):**
 
    | Input | Why |
@@ -77,9 +77,37 @@ Smoke results go to the scratch dir `/kaggle/working/results_smoke` and are excl
 - `python scripts/make_tables.py --root /kaggle/working/results` rebuilds every table. A missing or failed run is rendered as `—` with a footnote; no gap is ever filled.
 - `python scripts/calibrate_time.py --estimate queues/tier1.txt` re-estimates the remaining work from `_calibration/calibration.json`.
 
-## 6. Do not
+## 6. Several accounts in parallel
+
+Each account runs the same notebook on its own GPU quota, with a different `MODE` / `DATASET` (cell 1). Every queue line names its dataset, so `run_queue.py --dataset` splits the work without overlap. Each account backs up to its own `<username>/advc-revision-results` (`BACKUP_DATASET = 'auto'`).
+
+**Once per account:**
+- Import the notebook. Settings: GPU T4 x2, Internet On. Secrets: that account's own `KAGGLE_USERNAME` and `KAGGLE_KEY`.
+- Share `jainmanav20/advc-results` with the other accounts (dataset → Settings → Sharing). TinyImageNet runs need its `deit_small_ft.pt`.
+- After an account's first backup upload exists, share its `advc-revision-results` with the other two accounts the same way.
+
+**Round 1: start all three at once.**
+
+| Account | `MODE` | `DATASET` | Inputs besides the notebook | What it does |
+|---|---|---|---|---|
+| A | `tier1` | `tiny` | TinyImageNet, `advc-results` | TinyImageNet E0, R0 training (6 models), E1/E2/E4–E6 evals. About 12 h of 2-GPU time: one full session, the rest in round 2. |
+| B | `tier1+tier2` | `imagenette` | Imagenette | Imagenette E0, R0 training (6 models), all Imagenette tier1 evals, then the T4 seeds (tier2). About 9 h. |
+| C | `tier3` | `all` | Imagenette, TinyImageNet, `advc-results` | The tier3 trainings that need no tier1 model (T3 PGD-AT) and their evals. Jobs that need A's or B's models are deferred, and the queue stops when nothing else can run. |
+
+**Round 2: attach every account's `advc-revision-results` in every session.**
+
+| Account | `MODE` | `DATASET` | What it does |
+|---|---|---|---|
+| A | `tier1` | `tiny` | Finishes TinyImageNet tier1 (resumes from the checkpoints). |
+| C | `tier3` | `all` | T2 robust teacher (needs A's TinyImageNet FP32 AT model) and E7 combined attack (needs A's and B's models). Start it once A's and B's round-1 backups exist. |
+
+**Final:** any account, `MODE = 'tables'`, Accelerator None (no GPU quota), all three `advc-revision-results` attached. Cell 3 merges them; cell 6 runs the E0 / legacy checks, `stats.py` and `make_tables.py` over everything.
+
+**How the merge works (cell 3 + `kaggle_setup.py`):** the newest snapshot of each account is restored, oldest first. Each run directory `<exp_id>/<run_name>/` is taken whole from one copy: a finished run (`metrics.json`) is never replaced by an unfinished one, and between unfinished copies the one with more epochs wins. A single-dataset session's `--check-e0` reports the other dataset's cell as missing; that is expected.
+
+## 7. Do not
 
 - Do not edit `configs/base.yaml`; it holds the paper's settings. Revision-only settings live in `configs/revision.yaml`.
 - Do not change hyperparameters to improve results.
-- Do not run on CPU. Cell 2 asserts 2 GPUs.
+- Do not run experiments on CPU. Cell 2 asserts 2 GPUs (only `MODE = 'tables'` runs without them).
 - Do not mix smoke and real results directories.

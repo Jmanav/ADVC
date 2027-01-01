@@ -148,7 +148,8 @@ def snapshot(root: Path, stage_results: Path) -> tuple[int, int]:
             pass  # replaced or removed during the walk (e.g. an old epoch ckpt)
     (stage_results / SNAPSHOT_FILE).write_text(json.dumps(
         {"snapshot_unix": time.time(), "snapshot_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-         "files": n, "bytes": nbytes}))
+         "account": os.environ.get("KAGGLE_USERNAME"), "tag": os.environ.get("ADVC_RUN_TAG"),
+         "source": "backup", "files": n, "bytes": nbytes}))
     return n, nbytes
 
 

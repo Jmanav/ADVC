@@ -170,6 +170,18 @@ def parse_queue(path: str | Path) -> list[dict]:
     return jobs
 
 
+DATASET_RE = re.compile(r"--dataset[= ]+([A-Za-z0-9_-]+)")
+
+
+def job_dataset(cmd: str) -> str | None:
+    """'imagenette' / 'tiny' from a job command's --dataset argument (None if absent)."""
+    m = DATASET_RE.search(cmd)
+    if not m:
+        return None
+    v = m.group(1).lower()
+    return "tiny" if v.startswith("tiny") else v
+
+
 def parse_shard(text: str) -> tuple[int, int]:
     """'0/2' -> (0, 2)."""
     m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", text or "")
@@ -378,6 +390,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-requeue", type=int, default=3, help="re-defer limit for exit code 3/5")
     ap.add_argument("--no-steal", action="store_true", help="never run jobs that belong to other shards")
     ap.add_argument("--no-cache", action="store_true", help="ignore the done cache (always start every job)")
+    ap.add_argument("--dataset", default="all", choices=("all", "imagenette", "tiny"),
+                    help="run only the jobs whose command has --dataset <this> (multi-account split); "
+                         "summaries are then named summary_<queue>_<dataset>_<k>.json")
     ap.add_argument("--out", default=None, help="results root (default resolve_results_root())")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -389,6 +404,9 @@ def main(argv: list[str] | None = None) -> int:
     if not qpath.is_absolute() and not qpath.exists():
         qpath = REPO_ROOT / qpath
     all_jobs = parse_queue(qpath)
+    if args.dataset != "all":
+        all_jobs = [j for j in all_jobs if job_dataset(j["cmd"]) == args.dataset]
+    qtag = qpath.stem + ("" if args.dataset == "all" else f"_{args.dataset}")
     jobs = [j for j in all_jobs if j["index"] % shard[1] == shard[0]]
     qdir = root / "_queue"
     poll = float(args.poll_s)
@@ -423,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     qdir.mkdir(parents=True, exist_ok=True)
-    summary_path = qdir / f"summary_{qpath.stem}_{shard[0]}.json"
+    summary_path = qdir / f"summary_{qtag}_{shard[0]}.json"
     statuses = ("done", "skipped", "failed", "deferred", "deadline", "not-started", "killed")
 
     def new_state(j: dict, owner: int | None = None) -> dict:
@@ -450,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
             "counts_stolen": {s: sum(1 for v in stolen.values() if v["status"] == s) for s in statuses},
             "stolen": [stolen[i] for i in sorted(stolen)]})
 
-    hb = Heartbeat(qdir, shard, qpath.stem, max(10.0, poll))
+    hb = Heartbeat(qdir, shard, qtag, max(10.0, poll))
     hb.start()
 
     def can_start(job: dict | None = None) -> bool:
@@ -461,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         return remaining > 0 and remaining >= need
 
     def views() -> dict[int, dict]:
-        return other_shard_views(qdir, shard[0], qpath.stem, poll)
+        return other_shard_views(qdir, shard[0], qtag, poll)
 
     def cache_skip(job: dict) -> bool:
         """Mark `job` skipped without starting it if the done cache says it is finished."""

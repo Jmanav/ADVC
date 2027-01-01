@@ -146,7 +146,7 @@ tiny-imagenet dirs at `/kaggle/working/tiny_if/...`. Never symlink the read-only
 - **Entry points:**
   - `scripts/evaluate.py`: clean/fgsm/pgd/patch/combined/transfer.
   - `scripts/train_defense.py`: `defenses/train_v2.py`, recipe-driven.
-  - `scripts/run_queue.py`: one shard per GPU, `#@ needs=` dependencies, time budget.
+  - `scripts/run_queue.py`: one shard per GPU, `#@ needs=` dependencies, time budget. `--dataset imagenette|tiny` runs one dataset's jobs (multi-account split, KAGGLE.md §6); `kaggle_setup.py` restore merges several accounts' trees run-dir by run-dir (a finished run is never replaced by an unfinished copy).
   - `scripts/backup_results.py`: hourly upload of results/ to a private Kaggle dataset (notebook cell 3b), so a killed session loses at most an hour; cell 3 restores the newest snapshot by `_snapshot.json`.
   - `scripts/calibrate_time.py`, `scripts/kaggle_setup.py`, `scripts/efficiency.py` (E3), `scripts/grad_sanity.py` (E4a/b/d), `scripts/stats.py` (E8), `scripts/make_tables.py` (tables, `--check-e0`, `--check-legacy`).
 - **Results:**
