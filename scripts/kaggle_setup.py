@@ -215,12 +215,22 @@ def copy_tiny_local(src: Path, dst: Path, workers: int = 64) -> tuple[int, float
         if d.exists():
             return
         tmp = d.with_name(d.name + ".part")
-        shutil.copyfile(s, tmp)
-        os.replace(tmp, d)
+        for attempt in range(4):  # the input mount can return transient I/O errors
+            try:
+                shutil.copyfile(s, tmp)
+                os.replace(tmp, d)
+                return
+            except OSError:
+                if attempt == 3:
+                    raise
+                time.sleep(1.0 + attempt)
 
+    print(f"[setup] {len(pairs)} files to copy", flush=True)
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for _ in ex.map(one, pairs, chunksize=256):
-            pass
+        for i, _ in enumerate(ex.map(one, pairs), start=1):
+            if i % 10000 == 0:
+                el = time.time() - t0
+                print(f"[setup]   {i}/{len(pairs)} files, {el:.0f}s ({i / max(el, 1e-9):.0f} files/s)", flush=True)
     return len(pairs), time.time() - t0
 
 

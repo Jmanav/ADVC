@@ -27,7 +27,7 @@ Everything runs from one notebook, `notebooks/revision_queue_kaggle.ipynb`, in *
 |---|---|---|
 | 1 | `smoke` | `pytest` passes, or only CUDA/data skips with a reason are reported. Every smoke job is `done` in the summary (cell 7). Total target < 15 min. Paste cell 7's output back to Claude. |
 | 2 | `calibrate` | Paste the estimate table (GPU-h per tier, per-GPU wall clock with 2 shards) back to Claude. |
-| 3 | `tier1` | Cell 6 prints `--check-e0`, which must **PASS**: Imagenette INT8 clean vs 0.897325 and TinyImageNet FP32 FGSM vs 0.0554, ±0.005. If E0 fails, stop and report; do not run anything else. Repeat `tier1` sessions until the summary shows no `not-started` / `deferred` / `deadline` jobs. |
+| 3 | `tier1` | Cell 5 runs E0 first and prints `--check-e0`, which must **PASS**: Imagenette INT8 clean vs 0.897325 and TinyImageNet FP32 FGSM vs 0.0554, ±0.005. If E0 fails, stop and report; do not run anything else. Repeat `tier1` sessions until the summary shows no `not-started` / `deferred` / `deadline` jobs. |
 | 4 | `tier2` | T4 seeds 43/44 |
 | 5 | `tier3` | E7 combined, T3 at ε = 4/255, TinyImageNet T2/T3 |
 
@@ -41,7 +41,7 @@ Smoke results go to the scratch dir `/kaggle/working/results_smoke` and are excl
   - places `deit_small_ft.pt` where `models/loader.py` expects it;
   - links the July checkpoints under `/kaggle/working/legacy_ckpts/tiny-imagenet/{at,atkd}/`;
   - restores the newest attached results snapshot (notebook output or backup dataset, by `_snapshot.json`) into `/kaggle/working/results`.
-- **Cell 3b** checks the Kaggle API credentials (stops the session at once if they are rejected) and starts `scripts/backup_results.py` in the background. Every `BACKUP_EVERY_MIN` minutes (default 60) it uploads a snapshot of `results/` as a new version of the private dataset and deletes the older versions. `ckpt_epoch*.pt` (a copy of `ckpt_last.pt`), locks, heartbeats and temporary files are left out. Upload errors are logged in `nb_logs/backup.log` and never stop the experiments.
+- **Cell 3b** checks the Kaggle API credentials (stops the session at once if they are rejected) and starts `scripts/backup_results.py` in the background. Every `BACKUP_EVERY_MIN` minutes (default 60) it uploads a snapshot of `results/` as a new version of the private dataset. Hourly uploads keep the older versions; the session's final upload (cell 7) deletes all of them, so an account that attached an older version must re-select the latest before its next commit. Until then the dataset holds one version per hour of the session: check it fits the account's dataset storage quota (Kaggle profile → Datasets), since a failed upload is only logged. `ckpt_epoch*.pt` (a copy of `ckpt_last.pt`), locks, heartbeats and temporary files are left out. Upload errors are logged in `nb_logs/backup.log` and never stop the experiments.
 - **Cell 5** starts two shards in parallel:
   ```
   python scripts/run_queue.py --queue queues/tier1.txt --gpu 0 --shard 0/2 --time-budget-h <B>
@@ -50,9 +50,10 @@ Smoke results go to the scratch dir `/kaggle/working/results_smoke` and are excl
   - B = `SESSION_BUDGET_H` minus setup time minus `POST_RESERVE_H` (0.35 h for cells 6–7, plus 0.25 h for the final upload when the backup is on).
   - Job *i* belongs to shard *i* mod 2.
   - A job whose `#@ needs=` files do not exist yet (e.g. an eval waiting for a training run's `metrics.json`) is deferred and retried.
-  - No job starts with < 20 min of budget left.
+  - No job starts with < 20 min of budget left; no training with < 45 min, no TinyImageNet training with < 75 min, no long TinyImageNet evaluation (pgd / transfer / combined / patch) with < 40 min. Those are reported as `not-started` and run next session.
+  - In `tier1` sessions, cell 5 first runs only the E0 jobs, then `make_tables.py --check-e0 --dataset DATASET`; if that fails, no other job runs.
   - Training stops cleanly between epochs when the next epoch would overrun (exit 4, resumable).
-- **Cell 6** runs the E0 and legacy-parity checks, `stats.py` (E8) and `make_tables.py`. Tables go to `/kaggle/working/results/tables/`, with `provenance.json` mapping each cell to its run directories.
+- **Cell 6**: in tier1 sessions with TinyImageNet, the legacy-parity check (`--check-legacy`). With `MODE = 'tables'`: the E0 and legacy checks, `stats.py` (E8) and `make_tables.py`. Tables go to `/kaggle/working/results/tables/`, with `provenance.json` mapping each cell to its run directories.
 - **Cell 7** prints the per-shard summaries and any `failed.json`. It then deletes the data copies from `/kaggle/working` so the output stays small; results and logs are kept. With the backup on, it then makes the final upload and waits for it.
 
 ## 4. Persisting and resuming
@@ -98,12 +99,22 @@ Each account runs the same notebook on its own GPU quota, with a different `MODE
 
 | Account | `MODE` | `DATASET` | What it does |
 |---|---|---|---|
-| A | `tier1` | `tiny` | Finishes TinyImageNet tier1 (resumes from the checkpoints). |
-| C | `tier3` | `all` | T2 robust teacher (needs A's TinyImageNet FP32 AT model) and E7 combined attack (needs A's and B's models). Start it once A's and B's round-1 backups exist. |
+| A | `tier1` | `tiny` | Finishes TinyImageNet tier1 (resumes from the checkpoints). Needs only A's own backup, so it can start as soon as A's round 1 ends. |
+| C | `tier3` | `all` | T2 robust teacher (needs A's TinyImageNet FP32 AT model) and E7 combined attack (needs A's and B's models). Start it once A's and B's round-1 backups exist (A's TinyImageNet R0 models are done about 6.5 h into A's round 1). |
 
 **Final:** any account, `MODE = 'tables'`, Accelerator None (no GPU quota), all three `advc-revision-results` attached. Cell 3 merges them; cell 6 runs the E0 / legacy checks, `stats.py` and `make_tables.py` over everything.
 
-**How the merge works (cell 3 + `kaggle_setup.py`):** the newest snapshot of each account is restored, oldest first. Each run directory `<exp_id>/<run_name>/` is taken whole from one copy: a finished run (`metrics.json`) is never replaced by an unfinished one, and between unfinished copies the one with more epochs wins. A single-dataset session's `--check-e0` reports the other dataset's cell as missing; that is expected.
+**Before every commit:** in the notebook's Input panel, check that each attached `advc-revision-results` is at its **latest version** (Kaggle pins the version that was current when you attached it).
+
+**Watch in the first 20 minutes of a session** (the notebook log, or `nb_logs/` in the output of a running session):
+- `setup ready:` from cell 3. If cell 3 stops with `setup not ready`, an input is missing: attach it and commit again.
+- `[check-e0] ALL PASS` from cell 5 (tier1 sessions). Cell 5 runs only the E0 jobs first; if `check_e0` fails, **no other job runs** that session. Paste the output to Claude.
+- TinyImageNet (account A): the first training epoch's time in `results/R0_train/*/epochs.jsonl`, and the it/s in `_queue/logs/`. TinyImageNet throughput after the local copy has not been measured yet; if one epoch takes more than about 75 min, stop and report it.
+- `backup alive: True` in cell 5's progress lines.
+
+**End-of-session guards (`run_queue.py`):** no new TinyImageNet training job starts with less than 75 min of budget left (one epoch), no long TinyImageNet evaluation (pgd / transfer / combined / patch, no partial resume) with less than 40 min left, and no other training with less than 45 min left. Those jobs are reported as `not-started` and run next session.
+
+**How the merge works (cell 3 + `kaggle_setup.py`):** the newest snapshot of each account is restored, oldest first. Each run directory `<exp_id>/<run_name>/` is taken whole from one copy: a finished run (`metrics.json`) is never replaced by an unfinished one, and between unfinished copies the one with more epochs wins. Cell 5 checks E0 only for the session's `DATASET` (`make_tables.py --check-e0 --dataset`).
 
 ## 7. Do not
 

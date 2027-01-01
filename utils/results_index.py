@@ -125,6 +125,8 @@ CANON: dict[str, list[str]] = {
     "train_seed": ["checkpoint.meta.train_seed", "config.train_seed", "args.train_seed"],
     "train_attack": ["checkpoint.meta.recipe.train_attack", "config.recipe.train_attack",
                      "args.train_attack"],
+    # epsilon the defended model was TRAINED at (T3 trains at 4/255 and 8/255; evals may differ).
+    "train_eps": ["checkpoint.meta.eps", "config.eps"],
     "teacher": ["checkpoint.meta.teacher.kind", "config.teacher.kind", "args.teacher"],
     "teacher_sha": ["checkpoint.meta.teacher_sha256", "config.teacher_sha256"],
     "ckpt_path": ["checkpoint.path", "checkpoint_last", "args.ckpt"],

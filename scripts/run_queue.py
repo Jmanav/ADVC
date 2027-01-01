@@ -19,7 +19,7 @@ by this interpreter. The working directory is the repo root.
 Sharding: job i (0-based index among non-comment lines) belongs to shard i % n.
 Each job runs as a subprocess with CUDA_VISIBLE_DEVICES=<gpu>, RESULTS_DIR=<root>,
 ADVC_DEADLINE_UNIX=<start + budget> (train_defense.py stops between epochs),
-ADVC_QUEUE_SHARD=<k/n>; stdout+stderr are tee'd to <root>/_queue/logs/<k>_<i>.log.
+ADVC_QUEUE_SHARD=<k/n>; stdout+stderr are tee'd to <root>/_queue/logs/<queue>[_<dataset>]_<k>_<i>.log.
 
 Scheduling: one pass in order; jobs whose needs are missing are deferred and
 retried after the pass whenever their deps appear. While deferred jobs remain
@@ -28,7 +28,9 @@ shard's queue is running (fresh heartbeat <root>/_queue/heartbeat_<k>.json in st
 'running', not just 'waiting') or a live run lock exists under the root; otherwise it gives up on
 them. No job starts after the budget is spent, or when less than
 --min-remaining-min minutes remain (--min-remaining-train-min for train_defense.py jobs,
-whose first epoch cannot be predicted by the trainer's own deadline check). Exit code 3
+whose first epoch cannot be predicted by the trainer's own deadline check;
+--min-remaining-train-tiny-min for TinyImageNet training; --min-remaining-long-min for
+TinyImageNet pgd/transfer/combined/patch evaluations, which have no partial resume). Exit code 3
 (missing dependency) or 5 (run busy in another process) re-defers a job (at most
 --max-requeue times, at most once per --poll-s). Exit code 4 (train_defense.py:
 ADVC_DEADLINE_UNIX reached, checkpoint saved) is status "deadline": not retried
@@ -53,7 +55,7 @@ running, taking them from the END of the owner's list. Concurrent duplicates are
 prevented by the scripts' run locks (exit 5 -> deferred) and the done cache. Only
 evaluate.py / train_defense.py / efficiency.py / grad_sanity.py jobs are stolen.
 
-Summary: <root>/_queue/summary_<queue-stem>_<k>.json, rewritten after every job:
+Summary: <root>/_queue/summary_<queue-stem>[_<dataset>]_<k>.json, rewritten after every job:
 per-job status (done | skipped | failed | deferred | deadline | not-started | killed),
 exit code, duration, log path; jobs run for another shard are listed under "stolen".
 """
@@ -171,6 +173,14 @@ def parse_queue(path: str | Path) -> list[dict]:
 
 
 DATASET_RE = re.compile(r"--dataset[= ]+([A-Za-z0-9_-]+)")
+
+
+def is_long_eval(cmd: str) -> bool:
+    """TinyImageNet evaluate.py jobs whose attack runs for more than ~20 min at full size."""
+    if script_of(cmd) != "evaluate.py" or job_dataset(cmd) != "tiny":
+        return False
+    m = re.search(r"--attack[= ]+(\S+)", cmd)
+    return bool(m) and m.group(1) in ("pgd", "transfer", "combined", "patch")
 
 
 def job_dataset(cmd: str) -> str | None:
@@ -381,6 +391,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-remaining-train-min", type=float, default=45.0,
                     help="the same for train_defense.py jobs (a fresh run's first epoch is not "
                          "covered by the trainer's own deadline check)")
+    ap.add_argument("--min-remaining-train-tiny-min", type=float, default=75.0,
+                    help="the same for TinyImageNet trainings: one epoch is 6219 steps (~15-30 min GPU-bound, "
+                         "~60 min if data loading is slow) and a fresh run's epoch 1 is not deadline-checked")
+    ap.add_argument("--min-remaining-long-min", type=float, default=40.0,
+                    help="the same for long evaluations (TinyImageNet pgd/transfer/combined/patch, up to "
+                         "~36 min; evaluate.py has no partial resume, so a killed one is lost)")
     ap.add_argument("--hard-deadline-h", type=float, default=None,
                     help="terminate a running job this many hours after queue start "
                          "(default: budget end + --grace-min)")
@@ -390,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-requeue", type=int, default=3, help="re-defer limit for exit code 3/5")
     ap.add_argument("--no-steal", action="store_true", help="never run jobs that belong to other shards")
     ap.add_argument("--no-cache", action="store_true", help="ignore the done cache (always start every job)")
+    ap.add_argument("--match", default=None,
+                    help="run only the jobs whose command contains this text (e.g. '--exp-id E0_repro')")
     ap.add_argument("--dataset", default="all", choices=("all", "imagenette", "tiny"),
                     help="run only the jobs whose command has --dataset <this> (multi-account split); "
                          "summaries are then named summary_<queue>_<dataset>_<k>.json")
@@ -406,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     all_jobs = parse_queue(qpath)
     if args.dataset != "all":
         all_jobs = [j for j in all_jobs if job_dataset(j["cmd"]) == args.dataset]
+    if args.match:
+        all_jobs = [j for j in all_jobs if args.match in j["cmd"]]
     qtag = qpath.stem + ("" if args.dataset == "all" else f"_{args.dataset}")
     jobs = [j for j in all_jobs if j["index"] % shard[1] == shard[0]]
     qdir = root / "_queue"
@@ -471,12 +491,20 @@ def main(argv: list[str] | None = None) -> int:
     hb = Heartbeat(qdir, shard, qtag, max(10.0, poll))
     hb.start()
 
+    def need_min(job: dict | None) -> tuple[float, str]:
+        """Minutes of budget `job` needs before it may start, and the job kind."""
+        need, kind = float(args.min_remaining_min), "job"
+        if job is not None and script_of(job["cmd"]) == "train_defense.py":
+            need, kind = max(need, float(args.min_remaining_train_min)), "training job"
+            if job_dataset(job["cmd"]) == "tiny":
+                need, kind = max(need, float(args.min_remaining_train_tiny_min)), "TinyImageNet training job"
+        elif job is not None and is_long_eval(job["cmd"]):
+            need, kind = max(need, float(args.min_remaining_long_min)), "long TinyImageNet evaluation"
+        return need, kind
+
     def can_start(job: dict | None = None) -> bool:
         remaining = deadline - time.time()
-        need = float(args.min_remaining_min) * 60.0
-        if job is not None and script_of(job["cmd"]) == "train_defense.py":
-            need = max(need, float(args.min_remaining_train_min) * 60.0)
-        return remaining > 0 and remaining >= need
+        return remaining > 0 and remaining >= need_min(job)[0] * 60.0
 
     def views() -> dict[int, dict]:
         return other_shard_views(qdir, shard[0], qtag, poll)
@@ -501,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         st.pop("reason", None)
         hb.state["current_job"] = job["id"]
         hb.write()
-        log_path = qdir / "logs" / f"{shard[0]}_{job['index']:03d}.log"
+        log_path = qdir / "logs" / f"{qtag}_{shard[0]}_{job['index']:03d}.log"
         tag = f" (stolen from shard {st['owner_shard']})" if "owner_shard" in st else ""
         print(f"\n[queue] >>> [{job['index']}] {job['id']}{tag} (attempt {st['attempts']}, "
               f"{(deadline - time.time()) / 3600:.2f} h left)\n        {job['cmd']}", flush=True)
@@ -574,7 +602,8 @@ def main(argv: list[str] | None = None) -> int:
                 save_summary()
                 continue
             if not can_start(job):
-                st["reason"] = f"less than {args.min_remaining_train_min:g} min left for a training job"
+                _need, _kind = need_min(job)
+                st["reason"] = f"less than {_need:g} min left for a {_kind}"
                 print(f"[queue] not starting [{job['index']}] {job['id']}: {st['reason']}", flush=True)
                 continue
             if running_elsewhere(views(), job["id"]):

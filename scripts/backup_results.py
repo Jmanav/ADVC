@@ -39,6 +39,7 @@ import argparse
 import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -55,8 +56,8 @@ from utils.model_io import resolve_results_root  # noqa: E402
 SKIP = [rio.LOCK_FILE, rio.RUNNING_FILE, "heartbeat_*.json", "*.tmp", "*.partial", "ckpt_epoch*.pt"]
 LINK_MIN_BYTES = 16 * 1024 * 1024
 SNAPSHOT_FILE = "_snapshot.json"
-AUTH_MARKERS = ("401", "403", "unauthorized", "forbidden", "could not find kaggle.json")
-ERROR_MARKERS = AUTH_MARKERS + ("404", "not found", "error", "traceback")
+# Word-bounded, so sizes/ratings such as "1403MB" or "0.4038" in normal CLI output never match.
+ERROR_RE = re.compile(r"\b4(?:0[0-9]|1[0-9]|29)\b|\b5[0-9][0-9] server error|client error|traceback|unauthorized|forbidden", re.I)
 
 
 def log(msg: str) -> None:
@@ -77,8 +78,15 @@ def kaggle(args: list[str], timeout: int = 3600) -> tuple[int, str]:
 
 def looks_ok(rc: int, out: str) -> bool:
     """The CLI sometimes exits 0 after printing an error; check both."""
-    low = out.lower()
-    return rc == 0 and not any(m in low for m in ERROR_MARKERS)
+    return rc == 0 and not ERROR_RE.search(out)
+
+
+def token_env() -> None:
+    """New-style API tokens (KGAT_...) are read from KAGGLE_API_TOKEN by kaggle >= 1.8."""
+    key = os.environ.get("KAGGLE_KEY") or ""
+    if key.startswith("KGAT_") and not os.environ.get("KAGGLE_API_TOKEN"):
+        os.environ["KAGGLE_API_TOKEN"] = key
+        log("KAGGLE_KEY is a new-style token; also passing it as KAGGLE_API_TOKEN")
 
 
 def check_credentials(dataset: str) -> int:
@@ -90,13 +98,10 @@ def check_credentials(dataset: str) -> int:
     if owner != os.environ["KAGGLE_USERNAME"]:
         log(f"dataset owner {owner!r} != KAGGLE_USERNAME {os.environ['KAGGLE_USERNAME']!r}")
         return 2
-    # New-style API tokens (KGAT_...) are read from KAGGLE_API_TOKEN by kaggle >= 1.8.
-    if os.environ["KAGGLE_KEY"].startswith("KGAT_") and not os.environ.get("KAGGLE_API_TOKEN"):
-        os.environ["KAGGLE_API_TOKEN"] = os.environ["KAGGLE_KEY"]
-        log("KAGGLE_KEY is a new-style token; also passing it as KAGGLE_API_TOKEN")
+    token_env()
     # Authentication: listing your own datasets works whether or not the target exists.
     rc, out = kaggle(["datasets", "list", "--mine"], timeout=120)
-    if rc == 127 or rc != 0 or any(m in out.lower() for m in AUTH_MARKERS):
+    if rc != 0:  # the listing itself is never scanned for markers (sizes/ratings contain digits)
         log(f"credential check failed (exit {rc}): {out.strip()[:300]}")
         return 2
     # The target: Kaggle answers 403 (not 404) for a dataset that does not exist yet.
@@ -190,7 +195,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stage", default="/kaggle/working/_backup_stage",
                     help="staging dir; must be on the same filesystem as the root for hard links")
     ap.add_argument("--keep-old-versions", action="store_true",
-                    help="keep every dataset version (default: delete old ones to bound storage)")
+                    help="never delete dataset versions (default: hourly uploads keep old versions; the final "
+                         "upload of a session deletes ALL older versions, including any hourly one another "
+                         "account attached: such an account must re-select the latest version before its next commit)")
     ap.add_argument("--label", default="", help="text added to the version message")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--once", action="store_true", help="one upload, then exit")
@@ -200,9 +207,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.dataset.count("/") != 1:
         log(f"--dataset must be OWNER/SLUG, got {args.dataset!r}")
         return 1
-    rc = check_credentials(args.dataset)
-    if rc or args.check:
-        return rc
+    if args.check or args.once:
+        rc = check_credentials(args.dataset)
+        if rc or args.check:
+            return rc
+    else:
+        # Loop mode: the notebook ran --check just before; a transient API error here must not
+        # kill the backup for the whole session (failed uploads are logged and retried next time).
+        token_env()
     root = Path(args.root) if args.root else Path(resolve_results_root())
     stage = Path(args.stage)
     stop_file = stage.parent / "_backup_stop"
@@ -221,7 +233,10 @@ def main(argv: list[str] | None = None) -> int:
         while time.time() < next_t and not stop_file.exists():
             time.sleep(10)
         final = stop_file.exists()
-        upload(root, args.dataset, stage, message() + (" final" if final else ""), args.keep_old_versions)
+        # Old versions are deleted only by the final upload: another account may have attached one
+        # of today's hourly versions as an input.
+        upload(root, args.dataset, stage, message() + (" final" if final else ""),
+               keep_old=args.keep_old_versions or not final)
         if final:
             stop_file.unlink(missing_ok=True)
             log("final upload done; exiting")

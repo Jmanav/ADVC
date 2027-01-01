@@ -102,7 +102,7 @@ VARIANT_COMPARISONS: dict[str, dict] = {
     "pgd_at_vs_fgsm_at": {
         "a": {"exp_id": EXP["E2"], "defense": ["at", "at_kd"]},
         "b": {"exp_id": EXP["T3_eval"], "defense": ["at", "at_kd"]},
-        "match": ["dataset", "precision", "defense", "train_seed", "attack_cfg"],
+        "match": ["dataset", "precision", "defense", "train_seed", "train_eps", "attack_cfg"],
     },
     # Fixed-location patch (E6) vs the paper's random-location patch (E2 patch).
     # The attack configs differ by design (patch_loc), so only `attack` is matched.

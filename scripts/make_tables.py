@@ -805,7 +805,10 @@ def t05_sweep(ctx: Ctx) -> tuple[Table, dict]:
     """E5: robust accuracy vs eps; returns (table, series for the figure)."""
     sp = SPEC["t05_eps_sweep"]
     base = ctx.select(ri.find(ctx.ev, exp_id=sp["exp_ids"]), {})
-    eps_vals = sorted({round(float(v), 7) for v in base["eps"] if not ri.is_missing(v)}) if len(base) else []
+    # One RAW stored value per distinct eps (rounded only to deduplicate): the raw value is what
+    # ctx.pick compares with np.isclose(rtol=1e-6), and a rounded 1/255 would not match it.
+    eps_vals = (sorted({round(float(v), 7): float(v) for v in base["eps"] if not ri.is_missing(v)}.values())
+                if len(base) else [])
     attacks = sorted({a for a in base["attack"] if not ri.is_missing(a)}) if len(base) else []
     if eps_vals:
         hdr = ["Dataset", "Precision", "Defense", "Attack"] + \
@@ -1196,13 +1199,18 @@ def write_tables(tables: list[Table], out_dir: Path) -> None:
 
 # ── E0 check ──────────────────────────────────────────────────────────────────
 
-def check_e0(root: Path, tol: float, csv_root: Path) -> int:
-    """Compare E0_repro runs with committed legacy CSV rows. Returns exit code."""
+def check_e0(root: Path, tol: float, csv_root: Path, dataset: str = "all") -> int:
+    """Compare E0_repro runs with committed legacy CSV rows. Returns exit code.
+
+    dataset 'imagenette' / 'tiny' checks only that dataset's cell (multi-account split).
+    """
     df = ri.build_index(root)
     ok = ri.eval_runs(df)
     e0 = ri.find(ok, exp_id=EXP["E0"])
     fails = 0
-    for chk in E0_CHECKS:
+    checks = [c for c in E0_CHECKS if dataset == "all"
+              or ("tiny" if c["dataset"].startswith("tiny") else c["dataset"]) == dataset]
+    for chk in checks:
         path = csv_root / chk["csv"]
         if not path.is_file():
             print(f"FAIL  {chk['dataset']}: reference CSV not found: {path}")
@@ -1347,6 +1355,8 @@ def main() -> int:
     ap.add_argument("--root", default=None, help="results root (default: RESULTS_DIR / Kaggle default)")
     ap.add_argument("--out", default=None, help="output dir (default: <root>/tables)")
     ap.add_argument("--check-e0", action="store_true", help="E0 reproduction check against the committed CSVs")
+    ap.add_argument("--dataset", default="all", choices=("all", "imagenette", "tiny"),
+                    help="with --check-e0: check only this dataset's E0 cell")
     ap.add_argument("--check-legacy", action="store_true",
                     help="parity check: every committed legacy CSV row vs E2_main / E1_clean / E2_legacy runs")
     ap.add_argument("--tol", type=float, default=E0_TOL_DEFAULT,
@@ -1359,7 +1369,7 @@ def main() -> int:
     if args.check_e0 and args.check_legacy:
         ap.error("--check-e0 and --check-legacy are separate modes; run them one at a time")
     if args.check_e0:
-        return check_e0(root, args.tol, Path(args.legacy_csv_root))
+        return check_e0(root, args.tol, Path(args.legacy_csv_root), args.dataset)
     if args.check_legacy:
         return check_legacy(root, args.tol, Path(args.legacy_csv_root))
 
