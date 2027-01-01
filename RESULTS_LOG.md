@@ -282,3 +282,32 @@ train_train bs16  workers4   625 images   0.91 s  685.5 img/s
   - A 29× speed-up from 2× workers is implausible, so the cold-read reading is the likely one. It is still a HYPOTHESIS.
   - Cold rate ≈ 27–28 img/s; warm rate ≥ 685 img/s.
   - If the cold rate holds, the first pass over the 100k TinyImageNet train images takes about 1 h per new session (100,000 / 28 ≈ 3,570 s). That is arithmetic, not a measurement.
+
+## R-005 · Revision harness smoke run (queues/smoke.txt, MODE=smoke) · 2027-01-01
+
+Kaggle 2×T4, commit `0028d87`, 0.41 session hours. Cell 7 output as pasted by the user (verbatim):
+
+```
+MODE smoke | git 0028d87 backup_results: check credentials via 'datasets list --mine'; 403 on a missing dataset is not an auth failure | session hours 0.41
+summary_smoke_0.json {'done': 37, 'skipped': 2}
+summary_smoke_1.json {'done': 38}
+[backup 16:27:28] KAGGLE_KEY is a new-style token; also passing it as KAGGLE_API_TOKEN
+[backup 16:27:29] credentials ok; dataset jainmanav20/advc-revision-results-smoke not found yet (created on the first upload)
+[backup 16:27:29] loop: /kaggle/working/results_smoke -> jainmanav20/advc-revision-results-smoke every 60 min; stop with /kaggle/working/_backup_stop
+[backup 16:43:09] snapshot 359 files, 0.72 GB in 0s; uploading
+[backup 16:43:45] version failed (exit 1): Warning: Looks like you're using an outdated `kaggle` version (installed: 2.0.2), please consider upgrading to the latest version (2.2.6)
+Starting upload for file results.zip
+Upload successful: results.zip (624MB)
+403 Client Error: Forbidden for url: https://api.kaggle.com/v1/datasets.DatasetApiServ; trying create (first upload)
+[backup 16:44:30] uploaded | 81s total
+[backup 16:44:30] final upload done; exiting
+
+1.4G	/kaggle/working/results_smoke
+```
+
+### Reading
+
+- 77 of 77 smoke jobs finished: 75 `done`, 2 `skipped`. `skipped` means the job exited 0 with `ADVC_STATUS: skipped` or the done cache had it, i.e. its `metrics.json` already existed. No `failed`, `killed`, `deferred` or `not-started` jobs, and no `failed.json` was printed.
+- The pytest summary (cell 4) is not part of this output and is not recorded here.
+- Backup: `datasets version` failed with 403 because the dataset did not exist yet; `datasets create` then succeeded. This is the expected first-upload path. The first upload of the real dataset (`advc-revision-results`) will take the same path.
+- Smoke numbers are not results (32 images, 1 epoch) and are excluded from every table.
