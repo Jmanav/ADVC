@@ -311,3 +311,63 @@ Upload successful: results.zip (624MB)
 - The pytest summary (cell 4) is not part of this output and is not recorded here.
 - Backup: `datasets version` failed with 403 because the dataset did not exist yet; `datasets create` then succeeded. This is the expected first-upload path. The first upload of the real dataset (`advc-revision-results`) will take the same path.
 - Smoke numbers are not results (32 images, 1 epoch) and are excluded from every table.
+
+## R-006 · Account C: smoke on 62d92ef, then tier3 round 1 (MODE=tier3, DATASET=all) · 2027-01-01/02
+
+Kaggle 2×T4, commit `62d92ef`, account C (backup `<C>/advc-revision-results`). Cell 7 output as pasted by the user.
+
+Smoke (run by mistake: cell 1 still had `MODE = 'smoke'` after the notebook re-import), 0.24 session hours:
+
+```
+MODE smoke | git 62d92ef Pre-flight fixes before the three-account runs | session hours 0.24
+summary_smoke_0.json {'done': 39}
+summary_smoke_1.json {'done': 38}
+```
+
+Tier3 round 1, 6.64 session hours (backup lines shortened to the upload results):
+
+```
+MODE tier3 | git 62d92ef Pre-flight fixes before the three-account runs | session hours 6.64
+summary_tier3_0.json {'done': 19, 'deferred': 33, 'skipped': 5}
+summary_tier3_1.json {'done': 17, 'deferred': 33, 'skipped': 7}
+[backup 18:01:29] version failed (exit 1) ... 403 Client Error: Forbidden ...; trying create (first upload)
+[backup 18:01:38] uploaded | 11s total
+[backup 19:01:53] uploaded | ...   (hourly, 7 uploads in total, all "uploaded")
+[backup 23:37:14] uploaded | 21s total
+[backup 23:37:14] final upload done; exiting
+789M	/kaggle/working/results
+```
+
+### Reading
+
+- Smoke on the pre-flight commit: 77/77 jobs done, none failed. First run of the new code on Kaggle.
+- Tier3: 114 jobs in the queue (DATASET=all). 36 done + 12 skipped = 48, which is the number of tier3 jobs that need no tier1 model (pre-run dependency analysis). The 66 deferred jobs are the ones that need account A's or B's R0/T2 models; with no producer in this session the queue gave up on them, as designed. No failed, killed or not-started jobs; no failed.json printed.
+- `skipped` = the job's metrics.json already existed when its turn came (done cache or `ADVC_STATUS: skipped`); none were restored, so these are jobs finished by the other shard (work stealing) or lines sharing a run directory. Not verified per job.
+- Backup: first upload took the expected create path, then 6 more versions; final snapshot 0.47 GB.
+- No numbers are read from this session here; they enter the tables only through make_tables.py.
+
+## R-007 · Account B: tier1+tier2 Imagenette (MODE=tier1+tier2, DATASET=imagenette) · 2027-01-01/02
+
+Kaggle 2×T4, commit `62d92ef`, account B, 9.47 session hours. Cell 7 output as pasted by the user (backup lines shortened):
+
+```
+MODE tier1+tier2 | git 62d92ef Pre-flight fixes before the three-account runs | session hours 9.47
+summary_tier1_imagenette_0.json {'skipped': 1, 'done': 111}
+summary_tier1_imagenette_1.json {'done': 102, 'skipped': 11}
+summary_tier2_imagenette_0.json {'done': 16}
+summary_tier2_imagenette_1.json {'done': 16}
+PASS  imagenette {'precision': 'int8'} clean_acc: run=0.897325 ref=0.897325 |Δ|=0.000000 tol=0.005 n=3925 [E0_repro/imagenette_int8_none_clean]
+[check-e0] ALL PASS
+[backup 18:02:58] uploaded | 116s total   (first upload: version 403 -> create, expected)
+... hourly uploads, all "uploaded" ...
+[backup 02:30:04] uploaded | 94s total
+[backup 02:30:04] final upload done; exiting
+3.8G	/kaggle/working/results
+```
+
+### Reading
+
+- E0 (Imagenette): INT8 clean accuracy on the full 3,925-image val set reproduces the published 0.897325 exactly (|Δ| = 0).
+- tier1: 225 Imagenette jobs in the queue; 213 done + 12 skipped = 225. tier2: 32 of 32 done. No failed, killed, deferred or not-started jobs; no failed.json printed. Imagenette tier1 and tier2 are complete.
+- Backup: 10 uploads, all succeeded; final snapshot 2.13 GB (the local tree is 3.8 GB because ckpt_epoch*.pt copies are not uploaded).
+- Numbers other than E0 are not read here; they enter the tables only through make_tables.py.
